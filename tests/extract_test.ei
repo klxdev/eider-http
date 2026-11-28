@@ -4,7 +4,7 @@
 import core.sys
 import std.bytes
 import std.io
-import std.serial
+import std.serialization
 import std.stream
 import std.sync
 import std.time
@@ -18,7 +18,7 @@ fn lit(s: str) -> List[u8] { sys.lit(s) }
 @[derive(Serialize, Deserialize)]
 type Line = { sku: String, @[check(min = 1, max = 99)] qty: i32 }
 
-@[derive(Serialize, Deserialize), serial(rename_all = "camelCase")]
+@[derive(Serialize, Deserialize), serialization(rename_all = "camelCase")]
 type Order = {
     customer_name: String,
     lines: List[Line],
@@ -32,7 +32,7 @@ type Sort = | Asc | Desc
 type Page = {
     @[check(min = 1, max = 100)] limit: u32,
     offset: Option[u64],
-    @[serial(default)] tag: List[String],
+    @[serialization(default)] tag: List[String],
     q: Option[String],
     active: Option[bool],
     ratio: Option[f64],
@@ -48,7 +48,7 @@ type UserRef = { id: u64 }
 @[derive(Serialize, Deserialize)]
 type Loose = { a: i32 }
 
-@[derive(Serialize, Deserialize), serial(unknown = "ignore")]
+@[derive(Serialize, Deserialize), serialization(unknown = "ignore")]
 type Tolerant = { a: i32 }
 
 fn say(r: http.Response) uses io {

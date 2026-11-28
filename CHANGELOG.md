@@ -3,6 +3,10 @@
 eider-http's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## 0.8.2
+
+For Eider 0.8.1: `std/serial` is now `std/serialization` and the attribute `@[serial(...)]` is `@[serialization(...)]` (#207; the old names are removed, no alias). Sources that name the module or the attribute are migrated; nothing else changes.
+
 ## 0.8.1
 
 Features for the axum/hyper gaps (milestone v0.8.1; issues #13 to #21). All are additive: nothing changes for a program that does not use them,

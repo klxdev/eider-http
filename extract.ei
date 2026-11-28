@@ -28,7 +28,7 @@
 //! The decoding is eider-json's (`json`), and for the query, a form and the path a reader of
 //! text of this module's with the same data model, so the same type, attributes (`rename_all`,
 //! `name`, `default`, `check`, ...) and errors work in all four. Reading is strict as it is in
-//! eider-json: a member no field takes is an error (`@[serial(unknown = "ignore")]` on the type
+//! eider-json: a member no field takes is an error (`@[serialization(unknown = "ignore")]` on the type
 //! allows them); the path extractor is the exception, since a route's parameters are the route's
 //! business and a type may take just some of them. In the query and in forms a value is text,
 //! read as the field's type: integers and floats by their decimal text, `true` and `false` for a
@@ -43,7 +43,7 @@
 
 import core.sys
 import std.bytes
-import std.serial
+import std.serialization
 import std.stream
 import std.strings
 import std.time
@@ -65,7 +65,7 @@ pub type Rejection =
     | UnsupportedMedia(got: List[u8], want: List[u8])
     | TooLarge(limit: usize)
     | Failed(status: i32, detail: List[u8])
-    | Invalid(source: List[u8], errors: List[serial.Error])
+    | Invalid(source: List[u8], errors: List[serialization.Error])
 
 impl Rejection {
     /// The HTTP status: 400, 415, 413, 422 (or the status of a `Failed`: 408, 400).
@@ -100,7 +100,7 @@ impl Rejection {
                 let mut p = problem.new(422, "the request is not valid")
                 let body = bytes.eq(source, sys.lit("body")) || bytes.eq(source, sys.lit("form"))
                 for e in errs {
-                    for x in serial.errors(e) {
+                    for x in serialization.errors(e) {
                         let at = place(x)
                         if body {
                             p.errors.push(problem.FieldError(sys.lit("body"), pointer(at), x.msg))
@@ -120,11 +120,11 @@ impl Rejection {
 
 /// The decoder path of a failure: for a missing or unknown field, the field's own path (the
 /// decoder reports the record's).
-fn place(x: serial.Error) -> List[u8] {
+fn place(x: serialization.Error) -> List[u8] {
     for pre in List["missing field `", "unknown field `"] {
         let p = sys.lit(pre)
         if x.msg.len() > p.len() + 1 && bytes.eq(bytes.slice(x.msg, 0, p.len()), p) {
-            return serial.path_field(x.path, bytes.slice(x.msg, p.len(), x.msg.len() - 1))
+            return serialization.path_field(x.path, bytes.slice(x.msg, p.len(), x.msg.len() - 1))
         }
     }
     x.path.copy()
@@ -192,12 +192,12 @@ fn media_ok_json(ct: List[u8]) -> bool {
 
 /// The JSON body of `req` as a `T`: `Content-Type` `application/json` (or `application/x.+json`),
 /// at most `DEFAULT_MAX` bytes. See the module comment for the rejections.
-pub fn json[T: serial.Deserialize](req: http.Request) -> Result[T, Rejection] uses io, clock {
+pub fn json[T: serialization.Deserialize](req: http.Request) -> Result[T, Rejection] uses io, clock {
     json_with(req, DEFAULT_MAX)
 }
 
 /// `json` with a body limit of `max` bytes.
-pub fn json_with[T: serial.Deserialize](req: http.Request, max: usize) -> Result[T, Rejection] uses io, clock {
+pub fn json_with[T: serialization.Deserialize](req: http.Request, max: usize) -> Result[T, Rejection] uses io, clock {
     if !media_ok_json(req.content_type()) { return Err(UnsupportedMedia(req.content_type(), sys.lit("application/json"))) }
     let body = read_body(req, max)?
     json_bytes(body)
@@ -205,7 +205,7 @@ pub fn json_with[T: serial.Deserialize](req: http.Request, max: usize) -> Result
 
 /// A JSON text as a `T`, within eider-json's limits for untrusted input: 400 when it is not JSON
 /// (or is empty), 422 when it does not fit `T`.
-pub fn json_bytes[T: serial.Deserialize](body: List[u8]) -> Result[T, Rejection] {
+pub fn json_bytes[T: serialization.Deserialize](body: List[u8]) -> Result[T, Rejection] {
     if body.len() == 0 { return Err(Malformed(sys.lit("the request body is empty; a JSON value is required"))) }
     let doc = match jsn.parse_with(body, jsn.limits()) {
         Ok(d) => d
@@ -219,33 +219,33 @@ pub fn json_bytes[T: serial.Deserialize](body: List[u8]) -> Result[T, Rejection]
 
 /// `x` as a JSON response with this status (`application/json`). A value that cannot be written
 /// (a `with` adapter that fails) is a 500 problem, not a panic.
-pub fn respond_json[T: serial.Serialize](status: i32, x: T) -> http.Response {
+pub fn respond_json[T: serialization.Serialize](status: i32, x: T) -> http.Response {
     match jsn.to_bytes(x) {
         Ok(b) => http.json_response(status, b)
-        Err(e) => problem.with_detail(500, bytes.concat(sys.lit("the answer cannot be encoded: "), serial.error_text(e))).response()
+        Err(e) => problem.with_detail(500, bytes.concat(sys.lit("the answer cannot be encoded: "), serialization.error_text(e))).response()
     }
 }
 
 // ---- text: the query, forms and the path
 
-/// A reader of flat text members for std/serial: `names[i]` has the texts `groups[i]` (more than
+/// A reader of flat text members for std/serialization: `names[i]` has the texts `groups[i]` (more than
 /// one when the key repeats). `idx` -1 is the map itself, `elem` -1 the whole group of member `idx`,
 /// else one text of it. `forced` names the members a list is wanted from (see `decode_text`).
 type Text = { names: List[List[u8]], groups: List[List[List[u8]]], forced: List[List[u8]], idx: i64, elem: i64, path: List[u8] }
 
-fn one(t: Text) -> Result[List[u8], serial.Error] {
-    if t.idx < 0 { return Err(serial.error_at(t.path.copy(), sys.lit("expected a value, found a map"))) }
+fn one(t: Text) -> Result[List[u8], serialization.Error] {
+    if t.idx < 0 { return Err(serialization.error_at(t.path.copy(), sys.lit("expected a value, found a map"))) }
     let g = t.groups[t.idx as usize].copy()
     if t.elem >= 0 { return Ok(g[t.elem as usize].copy()) }
-    if g.len() != 1 { return Err(serial.error_at(t.path.copy(), sys.lit("expected one value, found a key given more than once"))) }
+    if g.len() != 1 { return Err(serialization.error_at(t.path.copy(), sys.lit("expected one value, found a key given more than once"))) }
     Ok(g[0].copy())
 }
 
-fn parsed(t: Text, what: str) -> Result[String, serial.Error] {
+fn parsed(t: Text, what: str) -> Result[String, serialization.Error] {
     let b = one(t)?
     match String.from_bytes(b) {
         Ok(s) => Ok(s)
-        Err(_) => Err(serial.error_at(t.path.copy(), sys.lit("the text has a NUL character")))
+        Err(_) => Err(serialization.error_at(t.path.copy(), sys.lit("the text has a NUL character")))
     }
 }
 
@@ -260,56 +260,56 @@ fn numeral(s: List[u8], float: bool) -> bool {
     true
 }
 
-impl serial.Deserializer for Text {
+impl serialization.Deserializer for Text {
     fn format(self) -> str { "form" }
     fn path(self) -> List[u8] { self.path.copy() }
-    fn kind(self) -> serial.Kind {
-        if self.idx < 0 { return serial.KMap }
+    fn kind(self) -> serialization.Kind {
+        if self.idx < 0 { return serialization.KMap }
         let g = self.groups[self.idx as usize].copy()
-        if self.elem >= 0 { return serial.KStr }
-        if g.len() > 1 || self.forced.contains(self.names[self.idx as usize].copy()) { return serial.KList }
-        if g[0].len() == 0 { return serial.KNull }
-        serial.KStr
+        if self.elem >= 0 { return serialization.KStr }
+        if g.len() > 1 || self.forced.contains(self.names[self.idx as usize].copy()) { return serialization.KList }
+        if g[0].len() == 0 { return serialization.KNull }
+        serialization.KStr
     }
-    fn read_bool(self) -> Result[bool, serial.Error] {
+    fn read_bool(self) -> Result[bool, serialization.Error] {
         let t = one(self)?
         if bytes.eq(t, sys.lit("true")) { return Ok(true) }
         if bytes.eq(t, sys.lit("false")) { return Ok(false) }
-        Err(serial.error_at(self.path.copy(), sys.lit("expected a boolean (true or false)")))
+        Err(serialization.error_at(self.path.copy(), sys.lit("expected a boolean (true or false)")))
     }
-    fn read_i64(self) -> Result[i64, serial.Error] {
+    fn read_i64(self) -> Result[i64, serialization.Error] {
         let t = one(self)?
-        if !numeral(t, false) { return Err(serial.error_at(self.path.copy(), sys.lit("expected an integer"))) }
+        if !numeral(t, false) { return Err(serialization.error_at(self.path.copy(), sys.lit("expected an integer"))) }
         match strings.parse_i64(parsed(self, "an integer")?) {
             Ok(v) => Ok(v)
-            Err(_) => Err(serial.error_at(self.path.copy(), sys.lit("the number is out of range")))
+            Err(_) => Err(serialization.error_at(self.path.copy(), sys.lit("the number is out of range")))
         }
     }
-    fn read_u64(self) -> Result[u64, serial.Error] {
+    fn read_u64(self) -> Result[u64, serialization.Error] {
         let t = one(self)?
         if !numeral(t, false) || t[0] == 45 {
-            if t.len() > 0 && t[0] == 45 && numeral(t, false) { return Err(serial.error_at(self.path.copy(), sys.lit("the number is out of range"))) }
-            return Err(serial.error_at(self.path.copy(), sys.lit("expected an integer")))
+            if t.len() > 0 && t[0] == 45 && numeral(t, false) { return Err(serialization.error_at(self.path.copy(), sys.lit("the number is out of range"))) }
+            return Err(serialization.error_at(self.path.copy(), sys.lit("expected an integer")))
         }
         match strings.parse_u64(parsed(self, "an integer")?) {
             Ok(v) => Ok(v)
-            Err(_) => Err(serial.error_at(self.path.copy(), sys.lit("the number is out of range")))
+            Err(_) => Err(serialization.error_at(self.path.copy(), sys.lit("the number is out of range")))
         }
     }
-    fn read_f64(self) -> Result[f64, serial.Error] {
+    fn read_f64(self) -> Result[f64, serialization.Error] {
         let t = one(self)?
-        if !numeral(t, true) { return Err(serial.error_at(self.path.copy(), sys.lit("expected a number"))) }
+        if !numeral(t, true) { return Err(serialization.error_at(self.path.copy(), sys.lit("expected a number"))) }
         match strings.parse_f64(parsed(self, "a number")?) {
             Ok(v) => Ok(v)
-            Err(_) => Err(serial.error_at(self.path.copy(), sys.lit("expected a number")))
+            Err(_) => Err(serialization.error_at(self.path.copy(), sys.lit("expected a number")))
         }
     }
-    fn read_string(self) -> Result[List[u8], serial.Error] { one(self) }
-    fn read_bytes(self) -> Result[List[u8], serial.Error] { one(self) }
-    fn read_time(self) -> Result[time.DateTime, serial.Error] {
+    fn read_string(self) -> Result[List[u8], serialization.Error] { one(self) }
+    fn read_bytes(self) -> Result[List[u8], serialization.Error] { one(self) }
+    fn read_time(self) -> Result[time.DateTime, serialization.Error] {
         match time.parse_rfc3339(one(self)?) {
             Ok(v) => Ok(v)
-            Err(_) => Err(serial.error_at(self.path.copy(), sys.lit("expected an RFC 3339 time")))
+            Err(_) => Err(serialization.error_at(self.path.copy(), sys.lit("expected an RFC 3339 time")))
         }
     }
     fn len(self) -> usize {
@@ -317,17 +317,17 @@ impl serial.Deserializer for Text {
         if self.elem >= 0 { return 0 }
         self.groups[self.idx as usize].len()
     }
-    fn at(self, i: usize) -> Result[Text, serial.Error] {
+    fn at(self, i: usize) -> Result[Text, serialization.Error] {
         if self.idx < 0 || self.elem >= 0 || i >= self.groups[self.idx as usize].len() {
-            return Err(serial.error_at(self.path.copy(), sys.lit("no such element")))
+            return Err(serialization.error_at(self.path.copy(), sys.lit("no such element")))
         }
-        Ok(Text(self.names.copy(), self.groups.copy(), self.forced.copy(), self.idx, i as i64, serial.path_index(self.path, i)))
+        Ok(Text(self.names.copy(), self.groups.copy(), self.forced.copy(), self.idx, i as i64, serialization.path_index(self.path, i)))
     }
     fn get(self, key: List[u8]) -> Option[Text] {
         if self.idx >= 0 { return None }
         for i in 0..self.names.len() {
             if bytes.eq(self.names[i], key) {
-                return Some(Text(self.names.copy(), self.groups.copy(), self.forced.copy(), i as i64, -1, serial.path_field(self.path, key)))
+                return Some(Text(self.names.copy(), self.groups.copy(), self.forced.copy(), i as i64, -1, serialization.path_field(self.path, key)))
             }
         }
         None
@@ -337,7 +337,7 @@ impl serial.Deserializer for Text {
         List.new()
     }
     fn value_at(self, i: usize) -> Text {
-        Text(self.names.copy(), self.groups.copy(), self.forced.copy(), i as i64, -1, serial.path_field(self.path, self.names[i]))
+        Text(self.names.copy(), self.groups.copy(), self.forced.copy(), i as i64, -1, serialization.path_field(self.path, self.names[i]))
     }
 }
 
@@ -352,13 +352,13 @@ fn starts(s: List[u8], p: str) -> bool {
 /// one), and the reader cannot know the field's type before it is asked, so a field that turns
 /// out to want a list ("expected a list") is read again as one. `lenient`: a member no field
 /// takes is dropped, not an error.
-fn decode_text[T: serial.Deserialize](names: List[List[u8]], groups: List[List[List[u8]]], lenient: bool) -> Result[T, serial.Error] {
+fn decode_text[T: serialization.Deserialize](names: List[List[u8]], groups: List[List[List[u8]]], lenient: bool) -> Result[T, serialization.Error] {
     let mut ns = names.copy()
     let mut gs = groups.copy()
     let mut forced: List[List[u8]] = List.new()
     let mut rounds: usize = 0
     while true {
-        let r: Result[T, serial.Error] = T.deserialize(Text(ns.copy(), gs.copy(), forced.copy(), -1, -1, List.new()))
+        let r: Result[T, serialization.Error] = T.deserialize(Text(ns.copy(), gs.copy(), forced.copy(), -1, -1, List.new()))
         match r {
             Ok(x) => { return Ok(x) }
             Err(e) => {
@@ -387,7 +387,7 @@ fn decode_text[T: serial.Deserialize](names: List[List[u8]], groups: List[List[L
             }
         }
     }
-    Err(serial.error("unreachable"))
+    Err(serialization.error("unreachable"))
 }
 
 /// The `key=value` pairs of urlencoded text, decoded (`+` is a space, `%XX`), grouped by key in
@@ -435,9 +435,9 @@ pub fn pairs(text: List[u8]) -> Result[(List[List[u8]], List[List[List[u8]]]), R
     Ok((names, groups))
 }
 
-fn from_text[T: serial.Deserialize](text: List[u8], source: str, lenient: bool) -> Result[T, Rejection] {
+fn from_text[T: serialization.Deserialize](text: List[u8], source: str, lenient: bool) -> Result[T, Rejection] {
     let (names, groups) = pairs(text)?
-    let got: Result[T, serial.Error] = decode_text(names, groups, lenient)
+    let got: Result[T, serialization.Error] = decode_text(names, groups, lenient)
     match got {
         Ok(x) => Ok(x)
         Err(e) => Err(Invalid(sys.lit(source), List[e]))
@@ -446,18 +446,18 @@ fn from_text[T: serial.Deserialize](text: List[u8], source: str, lenient: bool) 
 
 /// The query string of `req` as a `T` (see the module comment). An absent query is an empty one:
 /// a `T` of only `Option` and `default` fields reads from it.
-pub fn query[T: serial.Deserialize](req: http.Request) -> Result[T, Rejection] {
+pub fn query[T: serialization.Deserialize](req: http.Request) -> Result[T, Rejection] {
     from_text(req.query, "query", false)
 }
 
 /// The urlencoded form in the body of `req` (`Content-Type: application/x-www-form-urlencoded`,
 /// at most `DEFAULT_MAX` bytes) as a `T`, read like a query string.
-pub fn form[T: serial.Deserialize](req: http.Request) -> Result[T, Rejection] uses io, clock {
+pub fn form[T: serialization.Deserialize](req: http.Request) -> Result[T, Rejection] uses io, clock {
     form_with(req, DEFAULT_MAX)
 }
 
 /// `form` with a body limit of `max` bytes.
-pub fn form_with[T: serial.Deserialize](req: http.Request, max: usize) -> Result[T, Rejection] uses io, clock {
+pub fn form_with[T: serialization.Deserialize](req: http.Request, max: usize) -> Result[T, Rejection] uses io, clock {
     if !bytes.eq(req.content_type(), sys.lit("application/x-www-form-urlencoded")) {
         return Err(UnsupportedMedia(req.content_type(), sys.lit("application/x-www-form-urlencoded")))
     }
@@ -468,7 +468,7 @@ pub fn form_with[T: serial.Deserialize](req: http.Request, max: usize) -> Result
 /// The path parameters the router matched (`req.params`: `/users/:id`) as a `T`. Parameters the
 /// type has no field for are ignored. A parameter that does not read as its field's type is 422
 /// (the route matched, the value is not valid).
-pub fn path[T: serial.Deserialize](req: http.Request) -> Result[T, Rejection] {
+pub fn path[T: serialization.Deserialize](req: http.Request) -> Result[T, Rejection] {
     let mut names: List[List[u8]] = List.new()
     let mut groups: List[List[List[u8]]] = List.new()
     for p in req.params {
@@ -477,7 +477,7 @@ pub fn path[T: serial.Deserialize](req: http.Request) -> Result[T, Rejection] {
         g.push(p.value.copy())
         groups.push(g)
     }
-    let got: Result[T, serial.Error] = decode_text(names, groups, true)
+    let got: Result[T, serialization.Error] = decode_text(names, groups, true)
     match got {
         Ok(x) => Ok(x)
         Err(e) => Err(Invalid(sys.lit("path"), List[e]))

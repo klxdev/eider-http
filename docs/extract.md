@@ -2,7 +2,7 @@
 
 `import http.extract` reads a request into a `@[derive(Deserialize)]` type, the way axum's
 `Json<T>`, `Query<T>`, `Form<T>` and `Path<T>` do, and turns what is wrong with it into a
-problem+json answer. The decoding is `std/serial` over eider-json's data model, so one type
+problem+json answer. The decoding is `std/serialization` over eider-json's data model, so one type
 and its attributes (`rename_all`, `name`, `default`, `skip`, `unknown`, `@[check(...)]`) work
 for a JSON body, a query string, a form and path parameters.
 
@@ -11,7 +11,7 @@ for a JSON body, a query string, a form and path parameters.
 type NewTodo = { @[check(min_len = 1, max_len = 80)] title: String, done: Option[bool] }
 
 @[derive(Serialize, Deserialize)]
-type Listing = { @[check(min = 1, max = 100)] limit: u32, @[serial(default)] tag: List[String] }
+type Listing = { @[check(min = 1, max = 100)] limit: u32, @[serialization(default)] tag: List[String] }
 
 @[derive(Serialize, Deserialize)]
 type TodoId = { id: u64 }
@@ -97,7 +97,7 @@ text) and every value is text, read as the field's type:
   single value (`?tag=a`) as a list of one; a repeated key for any other field is a 422;
 - an enum without fields is its variant's name (`sort=Desc`, or the `rename_all` form).
 
-As in eider-json, a key no field takes is a 422 (`@[serial(unknown = "ignore")]` on the type
+As in eider-json, a key no field takes is a 422 (`@[serialization(unknown = "ignore")]` on the type
 lets them through). `path[T]` is the exception: it ignores route parameters the type has no
 field for, so one type can take part of `/orgs/:org/users/:id`. An absent query is an empty one.
 
