@@ -249,10 +249,13 @@ type Core = {
     last_frame_ms: i64,
     /// the peer's SETTINGS_ENABLE_CONNECT_PROTOCOL: 0 not known (no SETTINGS yet), 1 on, 2 off
     peer_connect: i32,
+    /// the streams we reset ourselves and have since forgotten (the newest 64): frames the peer sent before our
+    /// RST_STREAM reached it still arrive for them, and are dropped without an answer (RFC 9113 section 5.1)
+    reset_gone: List[u32],
 }
 
 fn new_core(client: bool, opt: Options) -> Core {
-    Core(Map.new(), 65535, 65535, 0, 65535, 16384, 100, if client { 1 } else { 2 }, 0, 0, -1, 0, false, false, String.from(""), 0, List.new(), List.new(), List.new(), false, List.new(), 0, 0, false, false, 0, 0)
+    Core(Map.new(), 65535, 65535, 0, 65535, 16384, 100, if client { 1 } else { 2 }, 0, 0, -1, 0, false, false, String.from(""), 0, List.new(), List.new(), List.new(), false, List.new(), 0, 0, false, false, 0, 0, List.new())
 }
 
 /// A connection (a handle: copies share it).
@@ -398,6 +401,7 @@ fn settle(c: Conn, id: u32) uses io, clock {
     let unread = c.core.modify(|inout k: Core| -> i64 {
         match k.streams.get(id) {
             Some(sl) => {
+                let ours = sl.modify(|inout s: Strm| -> bool { s.reset >= 0 && !s.reset_peer })
                 let st = sl.modify(|inout s: Strm| -> (bool, bool, bool, i64) {
                     let d = is_done(s)
                     // what nobody will read (a reset or released stream) goes back to the connection window
@@ -416,7 +420,13 @@ fn settle(c: Conn, id: u32) uses io, clock {
                     k.active -= 1
                     wake(k.owait)
                 }
-                if d && rel { k.streams.remove(id) }
+                if d && rel {
+                    k.streams.remove(id)
+                    if ours {
+                        if k.reset_gone.len() >= 64 { k.reset_gone.remove_range(0, 32) }
+                        k.reset_gone.push(id)
+                    }
+                }
                 lost
             }
             None => 0
@@ -1126,7 +1136,8 @@ fn on_rst(c: Conn, f: h2frame.Frame) -> Result[(), Error] uses io, clock {
     match found {
         Some(sl) => {
             sl.modify(|inout s: Strm| -> () {
-                if s.reset < 0 {
+                // a stream that is over both ways stays as it ended: a late RST_STREAM changes nothing
+                if s.reset < 0 && !(s.in_done && s.out_done) {
                     if code == h2frame.NO_ERROR && s.in_done {
                         // RFC 9113 section 8.1: a peer that has sent its whole message may reset the stream with NO_ERROR to
                         // stop ours (grpc-go does after its trailers). What it sent stays readable; we just stop sending.
@@ -1164,7 +1175,10 @@ fn on_data(c: Conn, f: h2frame.Frame) -> Result[(), Error] uses io, clock {
         None => {
             // a closed stream: the data is dropped, its window given back
             credit_conn(c, n)
-            stream_error(c, id, h2frame.STREAM_CLOSED)
+            // one we reset ourselves: the peer sent this before it saw our RST_STREAM; a second RST_STREAM
+            // (STREAM_CLOSED) would turn the NO_ERROR "stop sending" of section 8.1 into a failure there
+            let ours = c.core.modify(|inout k: Core| -> bool { k.reset_gone.contains(id) })
+            if !ours { stream_error(c, id, h2frame.STREAM_CLOSED) }
         }
         Some(sl) => {
             let payload = f.payload
@@ -1602,13 +1616,16 @@ pub fn connect(w: Wire, opt: Options) -> Result[Client, Error] uses io, clock, t
         writer(c)
         0
     })
+    // The preface is queued before the reader starts: the reader acknowledges the server's SETTINGS as soon as
+    // it reads them, and an acknowledgement queued first would reach the server ahead of the preface.
+    let started = emit(c, first_frames(opt, true))
     let rt = spawn(|| -> i32 {
         let hs = reader(c, None, || -> bool { false })
         fail_conn(c, h2frame.NO_ERROR, String.from("done"))
         drain(c)
         0
     })
-    if !emit(c, first_frames(opt, true)) {
+    if !started {
         c.close()
         let z1 = wt.join()
         let z2 = rt.join()
