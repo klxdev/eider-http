@@ -3,6 +3,10 @@
 eider-http's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## 0.8.3
+
+Needs eider-json 0.8.1. eider-json 0.8.0 names `std/serial`, which Eider 0.8.1 removed, so a program whose only path to eider-json was eider-http 0.8.2 did not build on Eider 0.8.1 or later. No source changes.
+
 ## 0.8.2
 
 For Eider 0.8.1: `std/serial` is now `std/serialization` and the attribute `@[serial(...)]` is `@[serialization(...)]` (#207; the old names are removed, no alias). Sources that name the module or the attribute are migrated; nothing else changes.
