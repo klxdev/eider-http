@@ -20,7 +20,8 @@ T=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
 fail=0
 n=0
-port=$(( 20000 + $$ % 20000 ))
+# below the ports the system hands to outgoing connections (Linux: 32768 up)
+port=$(( 10000 + $$ % 20000 ))
 
 check() { # name, output file, pattern...
   name=$1; out=$2; shift 2
