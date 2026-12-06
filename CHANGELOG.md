@@ -3,6 +3,13 @@
 eider-http's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## 0.9.0
+
+For Eider 0.9: the version and the `eider` series move to 0.9 with the toolchain.
+
+- **HTTP/2: the client's preface is queued before its reader starts, and DATA that arrives on a stream the endpoint has reset is dropped** instead of being treated as a connection error. Both were races seen as rare test failures (`h2_rst_noerror_test`, `ws_h2_test`); 600 stress runs pass.
+- Tests: the ALPN interop check and two test races are fixed.
+
 ## 0.8.3
 
 Needs eider-json 0.8.1. eider-json 0.8.0 names `std/serial`, which Eider 0.8.1 removed, so a program whose only path to eider-json was eider-http 0.8.2 did not build on Eider 0.8.1 or later. No source changes.
