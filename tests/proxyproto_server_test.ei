@@ -92,7 +92,8 @@ fn talk(label: str, a: net.Addr, pre: List[u8], req: List[u8], joined: bool) use
 }
 
 fn answer(label: str, s: i32) uses io, clock, net {
-    let dl = time.after(time.seconds(5))
+    // longer than the PROXY header timeout (5 s), after which the server drops a header cut short
+    let dl = time.after(time.seconds(15))
     let mut p = parse.responses(http.limits())
     let mut out = String.from(label)
     out.push_str(": ")
