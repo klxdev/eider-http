@@ -8,6 +8,7 @@ with (`eider` in eider.toml), the PATCH its own.
 For Eider 0.9: the version and the `eider` series move to 0.9 with the toolchain.
 
 - **HTTP/2: the client's preface is queued before its reader starts, and DATA that arrives on a stream the endpoint has reset is dropped** instead of being treated as a connection error. Both were races seen as rare test failures (`h2_rst_noerror_test`, `ws_h2_test`); 600 stress runs pass.
+- **The server sends `Connection: close` when a handler sets `keep_alive = false`.** It closed the connection without saying so, so a pooled client kept it for its next request and found it closed (a retry, or a failed request that could not be retried).
 - Tests: the ALPN interop check and two test races are fixed.
 
 ## 0.8.3

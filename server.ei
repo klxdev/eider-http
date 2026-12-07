@@ -910,7 +910,9 @@ fn serve_slot(t: transport.Transport, peer: List[u8], h: http.Handler, cfg: Conf
                 date_txt = http.imf_date(now_s)
             }
         }
-        let out = match http.write_response(resp, head_only, keep, date_txt) {
+        // a handler that set `keep_alive = false` is told to the client too (`Connection: close`), not only acted on:
+        // without the header the client keeps the connection for its next request and finds it closed
+        let out = match http.write_response(resp, head_only, keep && resp.keep_alive, date_txt) {
             Ok(b) => b
             Err(e) => http.write_response(http.error_response(500), head_only, false, date_txt).unwrap()
         }
