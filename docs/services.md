@@ -601,6 +601,13 @@ sink if the trace is sampled: `trace.log_sink(logger)` writes it as a `logging` 
 span on a request this service sends, so the trace continues downstream. The access record
 (`middleware.access_fields`) carries `trace_id`, which ties a log line to its span.
 
+`http/trace` is superseded by [eider-tracing](https://github.com/klxdev/eider-tracing) (eider-lang
+#215): spans with attributes, events and children, samplers, exporters (OTLP, JSON lines), and
+`tracing.httpmw`, a server layer and client calls that do what `trace.wrap` and `inject` do. It
+puts the same `trace_id`, `span_id`, `traceparent` and `tracestate` in the request's context, so
+`middleware.access_fields` works with either. The module stays in the 0.10 series unchanged;
+eider-http does not depend on eider-tracing (the dependency goes the other way).
+
 The router puts the matched pattern in the request's context and in the response's (`route`), and
 `metrics.by_route(m)` labels `http_requests_total` with `route` and keeps a latency histogram per
 route: `{route="/todos/:id",le="0.005"}`. A handler or layer that sets the response context

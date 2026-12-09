@@ -21,6 +21,15 @@
 //!
 //! Ids: random from the OS by default (`tracer`), counter-based and reproducible for tests
 //! (`seeded`).
+//!
+//! Superseded by eider-tracing (https://github.com/klxdev/eider-tracing, eider-lang #215), where
+//! tracing now lives: spans with attributes, events and children, samplers, `tracestate`
+//! parsing, OTLP and JSON-lines exporters, and `tracing.httpmw`, which does what `wrap` and
+//! `inject` do here and puts the same `trace_id`, `span_id`, `traceparent` and `tracestate` in
+//! the request's context. This module is kept as it is for the 0.10 series, so that programs
+//! that use it build unchanged; it is not a wrapper around eider-tracing, because eider-tracing
+//! depends on eider-http and not the other way round. New code should use eider-tracing (its
+//! README has the mapping from this module).
 
 import core.sys
 import std.bytes
