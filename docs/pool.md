@@ -101,6 +101,20 @@ final URL) and `redirects` (how many were followed): `resp.get_ctx("url")`.
 - `c.close()` closes the idle and h2 connections; the client keeps working afterwards.
 - Response `version` is 10 or 11 over HTTP/1.x and 20 over h2.
 
+A response that goes on for as long as the server likes (a log tail, server-sent events) is stopped from another task with a
+`Cancel`:
+
+```
+let stop = pool.canceller()
+let o = c.open_cancellable(pool.call("GET", url), stop)?
+// in the reading task: read until Err with kind NotConnected
+// in any task: stop.cancel()
+```
+
+A read that is waiting returns within `CANCEL_STEP_MS` (100 ms) and the reading task gives up the connection (HTTP/1.1) or
+resets the stream (h2). The wait for the response's head is not interrupted. Without it, `close` is for the reading task only
+and waits for a read to return.
+
 ## Cookies
 
 With `with_cookies(jar)` every response's `Set-Cookie` headers go to the jar and every request gets the jar's `Cookie` header (added

@@ -21,6 +21,18 @@ first: abc
 quiet: TimedOut
 rest: def
 ended: end
+-- cancel
+first: hihal
+quiet: TimedOut
+cancelled: NotConnected
+true
+again: NotConnected
+server saw the close: 1
+-- a byte at a time
+body: abcde
+true
+body: abcde
+true
 -- https, HTTP/1.1
 protocol: 11
 big: end
@@ -36,6 +48,10 @@ true
 redirected: hello
 head bytes: 0
 empty: end
+live: tick
+cancelled: NotConnected
+then: hello
+opened: 11
 -- https, h2
 protocol: 20
 big: end
@@ -51,3 +67,7 @@ true
 redirected: hello
 head bytes: 0
 empty: end
+live: tick
+cancelled: NotConnected
+then: hello
+opened: 1

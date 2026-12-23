@@ -107,6 +107,23 @@ pub fn new() -> Client {
     Client(options(), None, None, sync.lock(Pool(Map.new(), Map.new(), Map.new(), Map.new(), 0, 0, 0, 0)))
 }
 
+/// Stops the reading of a response opened with `open_cancellable`, from any task.
+pub type Cancel = { flag: sync.Lock[bool] }
+
+pub fn canceller() -> Cancel { Cancel(sync.lock(false)) }
+
+impl Cancel {
+    /// A read of the body that is waiting returns within `CANCEL_STEP_MS` with a `NotConnected` error, as does
+    /// every later one, and the connection (HTTP/1.1) or stream (h2) is given up then, by the reading task.
+    /// A call still waiting for the response's head is not interrupted. Safe to call twice.
+    fn cancel(self) { self.flag.modify(|inout f: bool| -> () { f = true }) }
+
+    fn cancelled(self) -> bool { self.flag.modify(|inout f: bool| -> bool { f }) }
+}
+
+/// The longest a cancelled read goes on waiting, in milliseconds.
+pub const CANCEL_STEP_MS: i64 = 100
+
 /// A client that verifies https servers against the operating system's CA bundle (read now).
 pub fn system() -> Result[Client, String] uses fs {
     let tls = secure.client_system()?
@@ -302,7 +319,7 @@ impl Client {
     /// Sends `c`: the whole exchange (cookies, the pool, redirects) before one deadline. A response with any status is an Ok;
     /// Err is for what could not be done (URL, connection, timeout, a refused or endless redirect, a response that does not parse).
     fn send(self, c: Call) -> Result[http.Response, String] uses net, io, clock, threads {
-        let (resp, body) = self.drive(c, false)?
+        let (resp, body) = self.drive(c, false, None)?
         Ok(resp)
     }
 
@@ -312,14 +329,24 @@ impl Client {
     /// `Accept-Encoding` is added and nothing is decoded: a `Content-Encoding` stays in the headers and
     /// the bytes are as sent. `limits.max_body` does not apply.
     fn open(self, c: Call) -> Result[Opened, String] uses net, io, clock, threads {
-        let (resp, body) = self.drive(c, true)?
+        self.opened(c, None)
+    }
+
+    /// `open`, with the body's reads stopped by `stop.cancel()` from any task (`read_by` cannot be
+    /// used for that: its deadline is set before the wait begins).
+    fn open_cancellable(self, c: Call, stop: Cancel) -> Result[Opened, String] uses net, io, clock, threads {
+        self.opened(c, Some(stop))
+    }
+
+    fn opened(self, c: Call, stop: Option[Cancel]) -> Result[Opened, String] uses net, io, clock, threads {
+        let (resp, body) = self.drive(c, true, stop)?
         match body {
             Some(b) => Ok(Opened(resp, b))
             None => Err(String.from("unreachable"))
         }
     }
 
-    fn drive(self, c: Call, streaming: bool) -> Result[(http.Response, Option[Incoming]), String] uses net, io, clock, threads {
+    fn drive(self, c: Call, streaming: bool, cancel: Option[Cancel]) -> Result[(http.Response, Option[Incoming]), String] uses net, io, clock, threads {
         let timeout = match c.timeout {
             Some(d) => d
             None => self.opt.timeout
@@ -355,7 +382,7 @@ impl Client {
             }
             let mut body_left: Option[Incoming] = None
             let mut resp = if streaming {
-                let (head, rest) = self.exchange_open(target, req, timeout, dl)?
+                let (head, rest) = self.exchange_open(target, req, timeout, dl, cancel)?
                 body_left = Some(rest)
                 head
             } else {
@@ -404,7 +431,7 @@ impl Client {
     }
 
     /// `exchange`, up to the response's head.
-    fn exchange_open(self, t: Target, req: http.Request, idle: time.Duration, dl: time.Deadline) -> Result[(http.Response, Incoming), String] uses net, io, clock, threads {
+    fn exchange_open(self, t: Target, req: http.Request, idle: time.Duration, dl: time.Deadline, cancel: Option[Cancel]) -> Result[(http.Response, Incoming), String] uses net, io, clock, threads {
         let key = t.origin()
         let me = self
         me.pool.modify(|inout p: Pool| -> () { p.requests += 1 })
@@ -418,7 +445,7 @@ impl Client {
                     match cc.open_response(req.copy(), 4611686018427387904, dl) {
                         Ok(head) => {
                             let pipe = Pipe(List[cc], List.new(), head.keep_alive, false, None)
-                            return Ok((head, incoming(pipe, self, key.copy(), idle)))
+                            return Ok((head, incoming(pipe, self, key.copy(), idle, cancel)))
                         }
                         Err(e) => {
                             cc.close()
@@ -432,7 +459,7 @@ impl Client {
                         Ok(x) => {
                             let (head, st) = x
                             let pipe = Pipe(List.new(), List[st], true, false, None)
-                            return Ok((head, incoming(pipe, self, key.copy(), idle)))
+                            return Ok((head, incoming(pipe, self, key.copy(), idle, cancel)))
                         }
                         Err(e) => {
                             if e.kind == h2.ERR_CLOSED {
@@ -760,14 +787,32 @@ impl Incoming {
 /// two lists, until the body is over).
 type Pipe = { one: List[client.Conn], two: List[h2.Stream], keep_alive: bool, ended: bool, broken: Option[stream.Error] }
 
-fn incoming(pipe: Pipe, me: Client, key: List[u8], idle: time.Duration) -> Incoming uses net, io, clock, threads {
+fn incoming(pipe: Pipe, me: Client, key: List[u8], idle: time.Duration, cancel: Option[Cancel]) -> Incoming uses net, io, clock, threads {
     let shared = sync.lock(pipe)
     let pull = |max: usize, dl: time.Deadline| -> Result[List[u8], stream.Error] {
         let limit = dl.earlier(time.after(idle))
-        shared.modify(|inout p: Pipe| -> Result[List[u8], stream.Error] { pipe_read(inout p, me, key.copy(), max, limit) })
+        match cancel {
+            None => shared.modify(|inout p: Pipe| -> Result[List[u8], stream.Error] { pipe_read(inout p, me, key.copy(), max, limit) })
+            Some(stop) => {
+                // wait in steps, looking at the flag between them: a read that timed out can be taken up again
+                while true {
+                    if stop.cancelled() {
+                        shared.modify(|inout p: Pipe| -> () { pipe_close(inout p, me, key.copy(), "the read was cancelled") })
+                    }
+                    let step = limit.earlier(time.after_ms(CANCEL_STEP_MS))
+                    match shared.modify(|inout p: Pipe| -> Result[List[u8], stream.Error] { pipe_read(inout p, me, key.copy(), max, step) }) {
+                        Ok(b) => { return Ok(b) }
+                        Err(e) => {
+                            if e.kind != stream.TimedOut || limit.expired() { return Err(e) }
+                        }
+                    }
+                }
+                Err(stream.error(stream.Other, "unreachable"))
+            }
+        }
     }
     let stop = || -> () {
-        shared.modify(|inout p: Pipe| -> () { pipe_close(inout p, me, key.copy()) })
+        shared.modify(|inout p: Pipe| -> () { pipe_close(inout p, me, key.copy(), "the body was closed") })
     }
     let mut body = Incoming(http.Body(pull), stop)
     // a response without a body is over already: the connection goes back now
@@ -830,9 +875,9 @@ fn pipe_finish(inout p: Pipe, me: Client, key: List[u8]) uses net, io, clock, th
     }
 }
 
-fn pipe_close(inout p: Pipe, me: Client, key: List[u8]) uses net, io, clock, threads {
+fn pipe_close(inout p: Pipe, me: Client, key: List[u8], why: str) uses net, io, clock, threads {
     if p.ended || p.broken.is_some() { return }
-    p.broken = Some(stream.error(stream.NotConnected, "the body was closed"))
+    p.broken = Some(stream.error(stream.NotConnected, why))
     if p.one.len() > 0 {
         p.one[0].close()
         p.one.clear()

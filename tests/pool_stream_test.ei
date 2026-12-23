@@ -149,12 +149,126 @@ fn slow() uses io, net, clock, threads {
     c.close()
 }
 
+// ---- cancelling from another task, and framing that arrives a byte at a time
+
+fn errkind(e: stream.Error) -> String {
+    String.from(if e.kind == stream.TimedOut { "TimedOut" } else if e.kind == stream.NotConnected { "NotConnected" } else { "Other" })
+}
+
+/// A server that sends `head` and then nothing, holding the connection until the client gives it up.
+fn cancelled() uses io, net, clock, threads {
+    print("-- cancel")
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let th = spawn(|| -> i32 {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let r = fd.read_by(c.fd.fd, 4096, time.after_ms(10000))
+        let z = sock.send_by(c.fd.fd, lit("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n5\r\nhal"), time.after_ms(10000))
+        // the client closes: the read ends
+        let mut ended: i32 = 0
+        match fd.read_by(c.fd.fd, 4096, time.after_ms(15000)) {
+            Ok(Some(b)) => { if b.len() == 0 { ended = 1 } }
+            Ok(None) => {}
+            Err(e) => {}
+        }
+        let y = fd.close(c.fd.fd)
+        ended
+    })
+    let c = pool.new()
+    let stop = pool.canceller()
+    let o = c.open_cancellable(pool.call("GET", url("http", port, "/x")).with_timeout(time.seconds(20)), stop).unwrap()
+    let mut b = o.body.copy()
+    line("first", sys.to_string(b.read(100).unwrap()))
+    match b.read_by(100, time.after_ms(250)) {
+        Ok(x) => print("read something")
+        Err(e) => line("quiet", errkind(e))
+    }
+    let other = stop
+    let canceller = spawn(|| -> i32 {
+        time.sleep_ms(300)
+        other.cancel()
+        0
+    })
+    let within = time.after_ms(5000)
+    match b.read(100) {
+        Ok(x) => print("read something")
+        Err(e) => line("cancelled", errkind(e))
+    }
+    print(!within.expired())
+    match b.read(100) {
+        Ok(x) => print("read something")
+        Err(e) => line("again", errkind(e))
+    }
+    stop.cancel()
+    b.close()
+    let j = canceller.join()
+    line("server saw the close", num(th.join() as i64))
+    c.close()
+}
+
+/// The response's framing is cut at every byte, with a pause longer than a read's deadline (and, for
+/// the cancellable body, than its step) inside: each read that timed out is taken up again.
+fn dripped(cancellable: bool, pause: i64) uses io, net, clock, threads {
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let wire = lit("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\nT: v\r\n\r\n")
+    let head: usize = 47
+    let th = spawn(|| -> i32 {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let r = fd.read_by(c.fd.fd, 4096, time.after_ms(10000))
+        let z = sock.send_by(c.fd.fd, bytes.slice(wire, 0, head), time.after_ms(10000))
+        for i in head..wire.len() {
+            time.sleep_ms(pause)
+            let w = sock.send_by(c.fd.fd, bytes.slice(wire, i, i + 1), time.after_ms(10000))
+        }
+        let y = fd.close(c.fd.fd)
+        0
+    })
+    let c = pool.new()
+    let call = pool.call("GET", url("http", port, "/x"))
+    let o = if cancellable { c.open_cancellable(call, pool.canceller()).unwrap() } else { c.open(call).unwrap() }
+    let mut b = o.body.copy()
+    let mut all: List[u8] = List.new()
+    let mut waits = 0
+    while true {
+        let dl = if cancellable { time.never() } else { time.after_ms(5) }
+        match b.read_by(100, dl) {
+            Ok(x) => {
+                if x.len() == 0 { break }
+                bytes.append(inout all, x)
+            }
+            Err(e) => {
+                if e.kind != stream.TimedOut { line("failed", errkind(e)); break }
+                waits += 1
+            }
+        }
+    }
+    line("body", sys.to_string(all))
+    print(cancellable || waits > 0)
+    let j = th.join()
+    c.close()
+}
+
 // ---- the Eider server
 
 const BIG: i32 = 300000
 
-fn app() -> http.Handler {
+/// Sends one piece, then nothing until the server stops.
+fn endless(d: http.Duplex) uses io, clock {
+    let send = d.send
+    let stopping = d.stopping
+    let x = send(sys.lit("tick"))
+    let dl = time.after_ms(20000)
+    while !stopping() && !dl.expired() { time.sleep_ms(10) }
+}
+
+fn app() -> http.Handler uses io, clock {
     let mut r = router.new()
+    r.get("/live", |q: http.Request| -> http.Response {
+        let mut x = http.response(200)
+        x.stream = Some(http.Stream(endless, false))
+        x
+    })
     r.get("/hello", |q: http.Request| -> http.Response { http.text(200, "hello") })
     r.get("/moved", |q: http.Request| -> http.Response {
         let mut x = http.text(302, "see there")
@@ -240,6 +354,25 @@ fn served(label: str, h2on: bool) uses io, net, clock, threads, fs {
     let (got6, how6) = drain(inout b6, 100)
     line("empty", how6)
 
+    // a response that goes on: cancelled, and the connection (h2: just the stream) is given up
+    let stop = pool.canceller()
+    let o7 = c.open_cancellable(pool.call("GET", url("https", port, "/live")), stop).unwrap()
+    let mut b7 = o7.body.copy()
+    line("live", sys.to_string(b7.read(100).unwrap()))
+    let other = stop
+    let canceller = spawn(|| -> i32 {
+        time.sleep_ms(200)
+        other.cancel()
+        0
+    })
+    match b7.read(100) {
+        Ok(x) => print("read something")
+        Err(e) => line("cancelled", errkind(e))
+    }
+    let j = canceller.join()
+    line("then", sys.to_string(c.get(url("https", port, "/hello")).unwrap().body))
+    line("opened", num(c.stats().opened))
+
     c.close()
     tok.cancel()
     let z = th.join()
@@ -248,6 +381,10 @@ fn served(label: str, h2on: bool) uses io, net, clock, threads, fs {
 fn main() uses io, net, clock, threads, fs {
     hostile()
     slow()
+    cancelled()
+    print("-- a byte at a time")
+    dripped(false, 15)
+    dripped(true, 130)
     served("-- https, HTTP/1.1", false)
     served("-- https, h2", true)
 }

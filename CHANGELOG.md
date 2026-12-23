@@ -5,6 +5,8 @@ with (`eider` in eider.toml), the PATCH its own.
 
 ## Unreleased
 
+- `pool.canceller()` and `Client.open_cancellable`: stop the reading of a streamed response from another task.
+
 - **`pool.Client.open`: streamed response bodies**, over HTTP/1.1 and h2. It returns the response's head and a `pool.Incoming` (a `stream.Reader` with `close`) that reads the body a piece at a time, with no size limit and no decoding (docs/pool.md "Streaming responses").
 - `client.Conn` gained `open_response`, `read_body`, `body_done` and `end_body`; `parse.Parser` gained `stream_body`, `body_done` and `idle_phase`. Nothing existing changes behaviour.
 
