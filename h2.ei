@@ -462,6 +462,11 @@ fn conn_failure(c: Conn) -> Option[Error] {
     })
 }
 
+/// Whether `e`, from a client's `Stream.send` of a request it has not ended itself, says that the server has already sent
+/// its whole response and stopped the request with RST_STREAM NO_ERROR (RFC 9113 section 8.1: a 401 or a 413 to a body it
+/// does not want). The request is over and the response is there to be read, so it is not a failure of the exchange.
+pub fn answered_early(e: Error) -> bool { e.kind == ERR_STATE && e.code == h2frame.STREAM_CLOSED }
+
 /// Why a stream that ended or was reset, or whose connection is gone, cannot be used.
 fn dead_reason(st: Stream) -> Error {
     match conn_failure(st.conn) {
@@ -1673,8 +1678,10 @@ impl Client {
             match st.send(req.body, true, dl) {
                 Ok(z) => {}
                 Err(e) => {
-                    st.release()
-                    return Err(e)
+                    if !answered_early(e) {
+                        st.release()
+                        return Err(e)
+                    }
                 }
             }
         }

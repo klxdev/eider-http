@@ -979,8 +979,10 @@ fn send_h2(c: h2.Client, req: http.Request, decode: Option[compression.Limits], 
         match st.send(q.body, true, dl) {
             Ok(z) => {}
             Err(e) => {
-                st.release()
-                return Err(e)
+                if !h2.answered_early(e) {
+                    st.release()
+                    return Err(e)
+                }
             }
         }
     }

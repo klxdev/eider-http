@@ -70,6 +70,17 @@ fn main() uses net, io, clock, threads {
         Err(e) => { say(String.from("send after the reset fails")) }
     }
     s.release()
+    // `fetch` with a body the server never reads (larger than the stream's window, so it is still being sent when the
+    // answer comes): the response, not an error about the unsent rest
+    let mut q = http.request("POST", lit("/early"))
+    for i in 0..(4000000 as i32) { q.body.push(65) }
+    match c.fetch(q, time.after(time.seconds(30))) {
+        Ok(r) => {
+            say("fetch with an unread body: {r.status}")
+            say(sys.to_string(r.body))
+        }
+        Err(e) => { say("fetch with an unread body fails: {e.why}") }
+    }
     c.close()
     let z4 = srv.join()
     say(String.from("done"))

@@ -1,4 +1,6 @@
 response read to the end
 early answer
 send after the reset fails
+fetch with an unread body: 200
+early answer
 done

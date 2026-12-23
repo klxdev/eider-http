@@ -1,0 +1,56 @@
+// http/pool over h2: a server that refuses a request body it has not read to the end answers 413 and stops the body with
+// RST_STREAM NO_ERROR (RFC 9113 section 8.1). The client gets the 413 (not an error about the unsent rest) and the
+// connection goes on (eider-lang#278).
+
+import core.sys
+import std.fs
+import std.io
+import std.net
+import std.task
+import std.time
+import http
+import http.h2
+import http.pool
+import http.secure
+import http.server
+
+fn url(port: i32) -> List[u8] {
+    let u = "https://127.0.0.1:{port}/in"
+    u.bytes()
+}
+
+fn main() uses io, net, clock, threads, fs {
+    let mut cfg = server.config()
+    cfg.log = None
+    let tls = secure.server_from_files(String.from("tests/pki/edchain.pem"), String.from("tests/pki/ed.key")).unwrap()
+    cfg.secure = Some(tls.with_h2().acceptor())
+    let mut opt = h2.options()
+    opt.max_body = 100000
+    cfg.h2 = Some(opt)
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats {
+        srv.serve(|r: http.Request| -> http.Response { http.text(200, "taken") }, t).unwrap()
+    })
+    let port = srv.port()
+    let trust = secure.client_roots_pem(fs.read(sys.lit("tests/pki/root.pem")).unwrap()).unwrap()
+    let c = pool.new().with_tls(trust)
+    let mut big: List[u8] = List.new()
+    for i in 0..(4000000 as i32) { big.push(65) }
+    for i in 0..(5 as i32) {
+        match c.post(url(port), "text/plain", big) {
+            Ok(r) => { print("too large: {r.status} over HTTP/{r.version}") }
+            Err(e) => { print("too large fails: {e}") }
+        }
+    }
+    match c.post(url(port), "text/plain", "small".bytes()) {
+        Ok(r) => { print("small: {r.status}") }
+        Err(e) => { print("small fails: {e}") }
+    }
+    let n = c.stats().opened
+    print("connections: {n}")
+    c.close()
+    tok.cancel()
+    let st = th.join()
+}
