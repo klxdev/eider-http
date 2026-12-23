@@ -1,0 +1,107 @@
+// http/pool and http/h2: a client that goes out of scope without `close` ends its connections (#23). Dropping the last
+// handle of a task joins it, and an HTTP/2 connection's tasks used to run on until the peer or the idle limit ended them.
+
+import core.sys
+import std.fs
+import std.io
+import std.net
+import std.stream
+import std.task
+import std.time
+import http
+import http.h2
+import http.pool
+import http.secure
+import http.server
+
+fn url(port: i32) -> List[u8] {
+    let u = "https://127.0.0.1:{port}/in"
+    u.bytes()
+}
+
+fn trust() -> secure.ClientTls uses fs {
+    secure.client_roots_pem(fs.read(sys.lit("tests/pki/root.pem")).unwrap()).unwrap()
+}
+
+/// Two GETs, then the client goes without `close`.
+fn once(port: i32, h2: bool, show: bool) uses io, net, clock, threads, fs {
+    let c = pool.new().with_tls(trust()).with_h2(h2)
+    // the second call finds the connection of the first in the pool
+    for i in 0..(2 as i32) {
+        match c.get(url(port)) {
+            Ok(r) => { if show { print("{r.status} over HTTP/{r.version}") } }
+            Err(e) => { print("fails: {e}") }
+        }
+    }
+    if show {
+        let n = c.stats().opened
+        print("connections: {n}")
+    }
+}
+
+/// The same with an `h2.Client`, whose options have no idle limit.
+fn direct(port: i32, close: bool) uses io, net, clock, threads, fs {
+    let c = secure.connect_h2("127.0.0.1", port, trust(), h2.options(), time.after(time.seconds(5))).unwrap()
+    let q = http.request("GET", "/in".bytes())
+    match c.fetch(q, time.after(time.seconds(5))) {
+        Ok(r) => { print("{r.status} from h2.Client") }
+        Err(e) => { print("fails: {e}") }
+    }
+    if close {
+        c.close()
+        c.close()
+    }
+}
+
+/// An opened response's body holds the pool it came from.
+fn body_only(port: i32) -> pool.Incoming uses io, net, clock, threads, fs {
+    let c = pool.new().with_tls(trust())
+    c.open(pool.call("GET", url(port))).unwrap().body
+}
+
+/// The descriptors this process has open.
+fn open_fds() -> usize uses fs { fs.list(sys.lit("/proc/self/fd")).unwrap().len() }
+
+fn timed(what: str, f: fn()) uses io, clock {
+    let t0 = time.mono_ms()
+    f()
+    let quick = time.mono_ms() - t0 < 5000
+    print("{what}: returned, in time {quick}")
+}
+
+fn main() uses io, net, clock, threads, fs {
+    let mut cfg = server.config()
+    cfg.log = None
+    let tls = secure.server_from_files(String.from("tests/pki/edchain.pem"), String.from("tests/pki/ed.key")).unwrap()
+    cfg.secure = Some(tls.with_h2().acceptor())
+    cfg.h2 = Some(h2.options())
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats {
+        srv.serve(|r: http.Request| -> http.Response { http.text(200, "hello") }, t).unwrap()
+    })
+    let port = srv.port()
+    timed("HTTP/1.1", || -> () { once(port, false, true) })
+    timed("HTTP/2", || -> () { once(port, true, true) })
+    timed("h2.Client", || -> () { direct(port, false) })
+    timed("h2.Client, closed twice first", || -> () { direct(port, true) })
+    timed("a streamed body outlives the client's variable", || -> () {
+        let mut b = body_only(port)
+        match b.read(100) {
+            Ok(x) => { print("read {x.len()} bytes") }
+            Err(e) => { print("read fails: {e.message}") }
+        }
+        b.close()
+    })
+    let before = open_fds()
+    for i in 0..(10 as i32) { once(port, false, false) }
+    for i in 0..(10 as i32) { once(port, true, false) }
+    // (the server is in this process too: it closes its ends a moment later)
+    let dl = time.after(time.seconds(10))
+    while open_fds() > before && !dl.expired() { time.sleep_ms(20) }
+    let left = open_fds() > before
+    print("descriptors left open: {left}")
+    tok.cancel()
+    let st = th.join()
+}

@@ -82,7 +82,47 @@ pub fn options() -> Options {
     Options(None, List.new(), time.seconds(30), 10, false, 8, time.seconds(90), lim, Some(compression.limits()), true, ho)
 }
 
-type Idle = { conn: client.Conn, since: i64 }
+/// An idle HTTP/1.1 connection. While `armed` the pool is its only holder, and `own` closes it when the pool goes (a
+/// client dropped without `close`); `leave` disarms it for whoever takes the connection out.
+type Idle = { conn: client.Conn, since: i64, armed: sync.Lock[bool], own: Mutex[IdleOwner] }
+
+/// Its drop runs `end` (never locked, like `h2.Owner`: a copy taken out of the Mutex would be dropped too).
+type IdleOwner = { end: fn() }
+
+impl Drop for IdleOwner {
+    fn drop(inout self) {
+        let f = self.end
+        f()
+    }
+}
+
+/// True the first time only.
+fn disarm(armed: sync.Lock[bool]) -> bool {
+    armed.modify(|inout a: bool| -> bool {
+        let was = a
+        a = false
+        was
+    })
+}
+
+fn idle_conn(c: client.Conn, now: i64) -> Idle uses io {
+    let armed = sync.lock(true)
+    let end = || -> () {
+        if disarm(armed) {
+            let mut x = c.copy()
+            x.close()
+        }
+    }
+    Idle(c, now, armed, Mutex.new(IdleOwner(end)))
+}
+
+impl Idle {
+    /// The connection, now the caller's to use or close.
+    fn leave(self) -> client.Conn {
+        let first = disarm(self.armed)
+        self.conn.copy()
+    }
+}
 
 type Pool = {
     idle: Map[List[u8], List[Idle]],
@@ -273,7 +313,7 @@ impl Client {
     }
 
     /// Closes the idle connections and the HTTP/2 connections (streams in flight end). The client is still usable: the next
-    /// call opens new ones.
+    /// call opens new ones. Not required: the connections also end when the last copy of the client goes.
     fn close(self) uses io, clock, threads {
         let all = self.pool.modify(|inout p: Pool| -> (List[Idle], List[h2.Client]) {
             let mut one: List[Idle] = List.new()
@@ -286,7 +326,7 @@ impl Client {
             (one, two)
         })
         for i in all.0 {
-            let mut c = i.conn.copy()
+            let mut c = i.leave()
             c.close()
         }
         for c in all.1 { c.close() }
@@ -607,18 +647,19 @@ impl Client {
             let mut found: Option[Lease] = None
             while list.len() > 0 && found.is_none() {
                 let i = list.len() - 1
-                let it = list[i].copy()
+                let since = list[i].since
+                let conn = list[i].leave()
                 list.remove(i)
-                if now - it.since > keep_ms {
-                    dead.push(it.conn)
+                if now - since > keep_ms {
+                    dead.push(conn)
                 } else {
-                    found = Some(One(it.conn, true))
+                    found = Some(One(conn, true))
                     p.reused += 1
                 }
             }
             // what is left is older than what was taken: if the newest expired, so did they all
             if found.is_none() {
-                for it in list { dead.push(it.conn) }
+                for it in list { dead.push(it.leave()) }
                 list = List.new()
             }
             p.idle.insert(key, list)
@@ -672,9 +713,9 @@ impl Client {
             }
             let mut live: List[Idle] = List.new()
             for it in list {
-                if now - it.since > keep_ms { gone.push(it.conn) } else { live.push(it) }
+                if now - it.since > keep_ms { gone.push(it.leave()) } else { live.push(it) }
             }
-            if max > 0 && live.len() < max { live.push(Idle(cc, now)) } else { gone.push(cc) }
+            if max > 0 && live.len() < max { live.push(idle_conn(cc, now)) } else { gone.push(cc) }
             p.idle.insert(key, live)
             gone
         })

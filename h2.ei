@@ -1609,8 +1609,27 @@ fn drain(c: Conn) uses io, clock {
     }
 }
 
-/// A client connection: the `Conn` and the tasks that run it. `close` ends it and waits for them.
-pub type Client = { conn: Conn, tasks: List[Task[i32]], scheme: List[u8], authority: List[u8] }
+/// The tasks of a client connection, `end`, which does what `Client.close` does (once), and the owner that calls it
+/// when the last copy goes. Part of `Client`'s representation, not something to make by hand.
+pub type Running = { tasks: List[Task[i32]], end: fn(), own: Mutex[Owner] }
+
+/// What the copies of a `Client` share so that the last one to go ends the connection (the Mutex is the language's
+/// handle with an atomic count of holders; it is never locked, because a copy taken out would be dropped too). The
+/// connection's own tasks hold the `Conn` and never this, so the last copy cannot go inside one of them.
+pub type Owner = { end: fn() }
+
+impl Drop for Owner {
+    // Without it the drop would only wait: the last drop of a Task joins it, and the reader and the writer
+    // run until something ends the connection.
+    fn drop(inout self) {
+        let f = self.end
+        f()
+    }
+}
+
+/// A client connection: the `Conn` and the tasks that run it. `close` ends it and waits for them, and so does
+/// the drop of its last copy: streams still open then fail, so keep the `Client` for as long as its streams.
+pub type Client = { conn: Conn, tasks: Running, scheme: List[u8], authority: List[u8] }
 
 /// Starts HTTP/2 on `w` as the client: sends the preface and SETTINGS and returns at once; the
 /// connection runs in tasks of its own until `close` or the peer's end. Streams are opened with
@@ -1637,7 +1656,19 @@ pub fn connect(w: Wire, opt: Options) -> Result[Client, Error] uses io, clock, t
         c.wire.release()
         return Err(closed_conn_err(h2frame.INTERNAL_ERROR, String.from("the connection could not be started")))
     }
-    Ok(Client(c, List[wt, rt], "http".bytes(), List.new()))
+    let tasks = List[wt, rt]
+    // once: `close`, `wait` and the drop of the last copy may each come to it
+    let ended = sync.lock(false)
+    let end = || -> () {
+        ended.modify(|inout done: bool| -> () {
+            if done { return }
+            c.close()
+            for t in tasks { let z = t.join() }
+            c.wire.release()
+            done = true
+        })
+    }
+    Ok(Client(c, Running(tasks, end, Mutex.new(Owner(end))), "http".bytes(), List.new()))
 }
 
 /// Connects to `name:port` over plain TCP and starts HTTP/2 on it (prior-knowledge h2c): the `Client`'s `fetch`
@@ -1723,17 +1754,16 @@ impl Client {
     fn failure(self) -> Option[Error] { self.conn.failure() }
     fn shutdown(self) uses io, clock { self.conn.shutdown() }
 
-    /// Ends the connection (GOAWAY, then the wire) and waits for its tasks.
+    /// Ends the connection (GOAWAY, then the wire) and waits for its tasks. Safe to call twice.
     fn close(self) uses io, clock {
-        self.conn.close()
-        for t in self.tasks { let z = t.join() }
-        self.conn.wire.release()
+        let f = self.tasks.end
+        f()
     }
 
     /// Waits for the connection to end (the peer's GOAWAY or close, or an error) and for its tasks.
     fn wait(self) uses io, clock {
-        for t in self.tasks { let z = t.join() }
-        self.conn.wire.release()
+        for t in self.tasks.tasks { let z = t.join() }
+        self.close()
     }
 }
 

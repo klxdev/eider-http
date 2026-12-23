@@ -98,7 +98,8 @@ final URL) and `redirects` (how many were followed): `resp.get_ctx("url")`.
 - Compressed responses are decoded (gzip, deflate, zstd) with an `Accept-Encoding` sent when the call set none, within
   `compression.limits()`; `with_decoding(None)` leaves them as they came.
 - `Stats` (`c.stats()`): `requests` (one per hop), `opened`, `reused`, `redirects`, `idle`, `h2_conns`.
-- `c.close()` closes the idle and h2 connections; the client keeps working afterwards.
+- `c.close()` closes the idle and h2 connections; the client keeps working afterwards. It is not required: when the last copy of
+  a client goes (an opened response's body holds one), its idle and h2 connections are closed too.
 - Response `version` is 10 or 11 over HTTP/1.x and 20 over h2.
 
 A response that goes on for as long as the server likes (a log tail, server-sent events) is stopped from another task with a

@@ -1,0 +1,15 @@
+200 over HTTP/11
+200 over HTTP/11
+connections: 1
+HTTP/1.1: returned, in time true
+200 over HTTP/20
+200 over HTTP/20
+connections: 1
+HTTP/2: returned, in time true
+200 from h2.Client
+h2.Client: returned, in time true
+200 from h2.Client
+h2.Client, closed twice first: returned, in time true
+read 5 bytes
+a streamed body outlives the client's variable: returned, in time true
+descriptors left open: false
