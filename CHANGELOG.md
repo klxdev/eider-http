@@ -6,6 +6,7 @@ with (`eider` in eider.toml), the PATCH its own.
 ## Unreleased
 
 - **A client dropped without `close()` ends its connections (#23).** A program that dropped a `pool.Client` or an `h2.Client` with an open HTTP/2 connection waited until the server or the idle limit (90 s in the pool, none in `h2.options()`) ended it, because dropping a task's last handle joins it. The last copy now closes the connection, as `close` does. The pool's idle HTTP/1.1 connections, whose sockets stayed open, are closed the same way. Streams of an `h2.Client` fail once its last copy is gone, so keep the client as long as its streams. `h2.Client.tasks` is now an `h2.Running` instead of a list of tasks; code that only passes it on is unaffected.
+- **`pool.Call.with_source`: request bodies read while they are sent**, over HTTP/1.1 and h2, from a file, bytes or any reader (`pool.Source`; docs/pool.md "Streaming requests"). `client.Conn` gained `request_stream` and `open_response_stream`, `h2.Stream` `send_body`, `http` `write_request_head` and `stream_size`. `pool.Call` has a new field, `source`; make calls with `pool.call`.
 - **The HTTP/2 client keeps a response that arrives before the request body is sent (eider-lang#278).** A server may answer early and stop the body with RST_STREAM NO_ERROR (RFC 9113 section 8.1). `h2.Client.fetch` and the pool then failed with "the stream is closed for sending" and lost the response; they now return it. `h2.answered_early` tells this case from a failure, for code that sends on a `Stream` itself.
 
 ## 0.10.1

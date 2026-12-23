@@ -39,11 +39,15 @@
 //! `open` returns a response's head at once and its body a piece at a time (`Incoming`): for downloads that
 //! should not be held in memory and responses that go on for as long as the server likes.
 //!
-//! Not here: streaming request bodies, proxies, HTTP/2 prior knowledge (h2c), a limit on connections per host (only on idle
+//! `Call.with_source` is the same for a request: a body read while it is sent (`Source`: a file, bytes, any reader).
+//!
+//! Not here: proxies, HTTP/2 prior knowledge (h2c), a limit on connections per host (only on idle
 //! ones), retries beyond the one above, `Retry-After`, a resolver cache.
 
 import core.sys
 import std.bytes
+import std.fd
+import std.fs
 import std.stream
 import std.sync
 import std.time
@@ -177,12 +181,65 @@ pub type Call = {
     headers: List[http.Header],
     body: List[u8],
     timeout: Option[time.Duration],
-    max_redirects: Option[usize]
+    max_redirects: Option[usize],
+    /// A body sent as it is read, instead of `body` (`with_source`).
+    source: Option[Source]
+}
+
+/// A request body read while it is sent, so it is never held whole. `size` is its length (sent as
+/// `Content-Length`, and checked against what `open` gives); None: not known, and it goes out chunked
+/// over HTTP/1.1. `open` starts it from its beginning: it is called for each time the body is
+/// sent, which is more than once when a 307 or 308 redirect is followed or a dead pooled connection is replaced.
+pub type Source = { size: Option[u64], open: fn() -> Result[http.Body, String] }
+
+/// The bytes of `b`.
+pub fn bytes_source(b: List[u8]) -> Source {
+    let n = b.len() as u64
+    Source(Some(n), || -> Result[http.Body, String] {
+        let at = sync.lock(0 as usize)
+        Ok(http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
+            Ok(at.modify(|inout i: usize| -> List[u8] {
+                let to = if b.len() - i < max { b.len() } else { i + max }
+                let out = bytes.slice(b, i, to)
+                i = to
+                out
+            }))
+        }))
+    })
+}
+
+/// The file `path`, of the size it has now: a file that then grows or shrinks fails the call.
+pub fn file_source(path: List[u8]) -> Result[Source, String] uses fs, io {
+    let n = fs.stat(path.copy())?.size
+    Ok(Source(Some(n as u64), || -> Result[http.Body, String] {
+        let f = fd.open_owned(path.copy(), fd.READ, 0)?
+        Ok(http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
+            match fd.read(f.raw(), max as i64) {
+                Ok(b) => Ok(b)
+                Err(m) => Err(stream.error_text(stream.Other, m))
+            }
+        }))
+    }))
+}
+
+/// A body that can be read only once (a pipe, a response being passed on): a call that would have to
+/// send it again fails.
+pub fn once_source(body: http.Body, size: Option[u64]) -> Source {
+    let used = sync.lock(false)
+    Source(size, || -> Result[http.Body, String] {
+        let was = used.modify(|inout u: bool| -> bool {
+            let w = u
+            u = true
+            w
+        })
+        if was { return Err(String.from("the request body can't be sent again: it can be read only once")) }
+        Ok(body)
+    })
 }
 
 /// A call with no headers and no body. `url` is bytes (`"http://...".bytes()`, or `sys.lit("...")`).
 pub fn call(method: str, url: List[u8]) -> Call {
-    Call(sys.lit(method), url, List.new(), List.new(), None, None)
+    Call(sys.lit(method), url, List.new(), List.new(), None, None, None)
 }
 
 impl Call {
@@ -190,24 +247,32 @@ impl Call {
     fn with_header(self, name: str, value: List[u8]) -> Call {
         let mut hs = self.headers.copy()
         hs.push(http.Header(sys.lit(name), value))
-        Call(self.method, self.url, hs, self.body, self.timeout, self.max_redirects)
+        Call(self.method, self.url, hs, self.body, self.timeout, self.max_redirects, self.source)
     }
 
     /// Sets the body and its `Content-Type`.
     fn with_body(self, content_type: str, body: List[u8]) -> Call {
         let mut hs = self.headers.copy()
         hs.push(http.Header(sys.lit("Content-Type"), sys.lit(content_type)))
-        Call(self.method, self.url, hs, body, self.timeout, self.max_redirects)
+        Call(self.method, self.url, hs, body, self.timeout, self.max_redirects, None)
+    }
+
+    /// Sets a body that is read while it is sent, and its `Content-Type`. The call's timeout then holds for each
+    /// piece of the body, for connecting and for the response, not for the call as a whole.
+    fn with_source(self, content_type: str, source: Source) -> Call {
+        let mut hs = self.headers.copy()
+        hs.push(http.Header(sys.lit("Content-Type"), sys.lit(content_type)))
+        Call(self.method, self.url, hs, List.new(), self.timeout, self.max_redirects, Some(source))
     }
 
     /// The deadline of this call (redirects included), instead of the client's.
     fn with_timeout(self, d: time.Duration) -> Call {
-        Call(self.method, self.url, self.headers, self.body, Some(d), self.max_redirects)
+        Call(self.method, self.url, self.headers, self.body, Some(d), self.max_redirects, self.source)
     }
 
     /// At most `n` redirects for this call (0: return the 3xx).
     fn with_max_redirects(self, n: usize) -> Call {
-        Call(self.method, self.url, self.headers, self.body, self.timeout, Some(n))
+        Call(self.method, self.url, self.headers, self.body, self.timeout, Some(n), self.source)
     }
 }
 
@@ -391,7 +456,8 @@ impl Client {
             Some(d) => d
             None => self.opt.timeout
         }
-        let dl = time.after(timeout)
+        let mut dl = time.after(timeout)
+        let mut with_body = true
         let limit = match c.max_redirects {
             Some(n) => n
             None => self.opt.max_redirects
@@ -420,13 +486,26 @@ impl Client {
                 }
                 None => {}
             }
+            let source = if with_body { c.source } else { None }
+            match source {
+                Some(src) => {
+                    // each step of a call with a streamed body has the timeout to itself
+                    dl = time.after(timeout)
+                    req.headers = without(req.headers, "content-length")
+                    match src.size {
+                        Some(n) => { req.headers.push(http.Header(sys.lit("Content-Length"), bytes.from_u64(n))) }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
             let mut body_left: Option[Incoming] = None
             let mut resp = if streaming {
-                let (head, rest) = self.exchange_open(target, req, timeout, dl, cancel)?
+                let (head, rest) = self.exchange_open(target, req, source, timeout, dl, cancel)?
                 body_left = Some(rest)
                 head
             } else {
-                self.exchange(target, req, dl)?
+                self.exchange(target, req, source, timeout, dl)?
             }
             match self.jar {
                 Some(jar) => {
@@ -461,6 +540,7 @@ impl Client {
             if to_get {
                 method = sys.lit("GET")
                 body = List.new()
+                with_body = false
                 headers = strip_content(headers)
             }
             self.pool.modify(|inout p: Pool| -> () { p.redirects += 1 })
@@ -471,7 +551,7 @@ impl Client {
     }
 
     /// `exchange`, up to the response's head.
-    fn exchange_open(self, t: Target, req: http.Request, idle: time.Duration, dl: time.Deadline, cancel: Option[Cancel]) -> Result[(http.Response, Incoming), String] uses net, io, clock, threads {
+    fn exchange_open(self, t: Target, req0: http.Request, src: Option[Source], idle: time.Duration, dl: time.Deadline, cancel: Option[Cancel]) -> Result[(http.Response, Incoming), String] uses net, io, clock, threads {
         let key = t.origin()
         let me = self
         me.pool.modify(|inout p: Pool| -> () { p.requests += 1 })
@@ -479,10 +559,12 @@ impl Client {
         while true {
             tries += 1
             let l = self.lease(t, key.copy(), dl)?
+            let req = with_body_of(req0, src, l)?
             match l {
                 One(c, reused) => {
                     let mut cc = c.copy()
-                    match cc.open_response(req.copy(), 4611686018427387904, dl) {
+                    let r = if src.is_some() { cc.open_response_stream(req.copy(), 4611686018427387904, idle) } else { cc.open_response(req.copy(), 4611686018427387904, dl) }
+                    match r {
                         Ok(head) => {
                             let pipe = Pipe(List[cc], List.new(), head.keep_alive, false, None)
                             return Ok((head, incoming(pipe, self, key.copy(), idle, cancel)))
@@ -495,7 +577,7 @@ impl Client {
                     }
                 }
                 Mux(c, reused) => {
-                    match open_h2(c, req.copy(), dl) {
+                    match open_h2(c, req.copy(), idle, dl) {
                         Ok(x) => {
                             let (head, st) = x
                             let pipe = Pipe(List.new(), List[st], true, false, None)
@@ -536,7 +618,7 @@ impl Client {
     }
 
     /// One request to one origin: a connection from the pool or a new one, with the retry for a pooled connection that turned out dead.
-    fn exchange(self, t: Target, req: http.Request, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock, threads {
+    fn exchange(self, t: Target, req0: http.Request, src: Option[Source], idle: time.Duration, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock, threads {
         let key = t.origin()
         let me = self
         me.pool.modify(|inout p: Pool| -> () { p.requests += 1 })
@@ -544,10 +626,12 @@ impl Client {
         while true {
             tries += 1
             let l = self.lease(t, key.copy(), dl)?
+            let req = with_body_of(req0, src, l)?
             match l {
                 One(c, reused) => {
                     let mut cc = c.copy()
-                    match cc.request(req.copy(), dl) {
+                    let r = if src.is_some() { cc.request_stream(req.copy(), idle) } else { cc.request(req.copy(), dl) }
+                    match r {
                         Ok(r) => {
                             self.give_back(key.copy(), cc)
                             return Ok(r)
@@ -560,7 +644,7 @@ impl Client {
                     }
                 }
                 Mux(c, reused) => {
-                    match fetch_h2(c, req.copy(), self.opt.limits.max_body, self.opt.decode, dl) {
+                    match fetch_h2(c, req.copy(), self.opt.limits.max_body, self.opt.decode, idle, dl) {
                         Ok(r) => { return Ok(r) }
                         Err(e) => {
                             if e.kind == h2.ERR_CLOSED {
@@ -947,8 +1031,9 @@ fn discard(b: Incoming) uses net, io, clock, threads {
 }
 
 /// `fetch_h2`, up to the response's head.
-fn open_h2(c: h2.Client, req: http.Request, dl: time.Deadline) -> Result[(http.Response, h2.Stream), h2.Error] uses io, clock {
-    let st = send_h2(c, req, None, dl)?
+fn open_h2(c: h2.Client, req: http.Request, idle: time.Duration, dl0: time.Deadline) -> Result[(http.Response, h2.Stream), h2.Error] uses io, clock {
+    let st = send_h2(c, req, None, idle, dl0)?
+    let dl = if req.stream.is_some() { time.after(idle) } else { dl0 }
     match st.headers(dl) {
         Ok(head) => Ok((h2_response(head), st))
         Err(e) => {
@@ -959,6 +1044,40 @@ fn open_h2(c: h2.Client, req: http.Request, dl: time.Deadline) -> Result[(http.R
 }
 
 // ---- leases
+
+/// The request for one attempt over `l`: with `src` started from its beginning, if there is one.
+/// When that fails the connection is given up.
+fn with_body_of(req: http.Request, src: Option[Source], l: Lease) -> Result[http.Request, String] uses io {
+    match src {
+        None => Ok(req)
+        Some(x) => {
+            let f = x.open
+            match f() {
+                Ok(b) => {
+                    let mut q = req.copy()
+                    q.stream = Some(b)
+                    Ok(q)
+                }
+                Err(e) => {
+                    match l {
+                        One(c, _) => {
+                            let mut cc = c.copy()
+                            cc.close()
+                        }
+                        Mux(_, _) => {}
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+fn without(hs: List[http.Header], name: str) -> List[http.Header] {
+    let mut out: List[http.Header] = List.new()
+    for h in hs { if !http.eq_ci_s(h.name, name) { out.push(h) } }
+    out
+}
 
 type Lease = | One(c: client.Conn, reused: bool) | Mux(c: h2.Client, reused: bool)
 
@@ -989,8 +1108,8 @@ fn conn_specific(n: List[u8]) -> bool {
     http.eq_s(n, "connection") || http.eq_s(n, "keep-alive") || http.eq_s(n, "proxy-connection") || http.eq_s(n, "transfer-encoding") || http.eq_s(n, "upgrade") || http.eq_s(n, "host")
 }
 
-/// Opens the stream of `req` and sends its body.
-fn send_h2(c: h2.Client, req: http.Request, decode: Option[compression.Limits], dl: time.Deadline) -> Result[h2.Stream, h2.Error] uses io, clock {
+/// Opens the stream of `req` and sends its body (one in `req.stream` with `idle` for each piece).
+fn send_h2(c: h2.Client, req: http.Request, decode: Option[compression.Limits], idle: time.Duration, dl: time.Deadline) -> Result[h2.Stream, h2.Error] uses io, clock {
     let mut q = req.copy()
     match http.check_headers(q.headers) {
         Ok(z) => {}
@@ -1014,9 +1133,18 @@ fn send_h2(c: h2.Client, req: http.Request, decode: Option[compression.Limits], 
         if conn_specific(n) { continue }
         hs.push(http.Header(n, f.value))
     }
-    let has_body = q.body.len() > 0 || http.eq_s(q.method, "POST") || http.eq_s(q.method, "PUT") || http.eq_s(q.method, "PATCH")
+    let has_body = q.stream.is_some() || q.body.len() > 0 || http.eq_s(q.method, "POST") || http.eq_s(q.method, "PUT") || http.eq_s(q.method, "PATCH")
     let st = c.open(hs, !has_body, dl)?
-    if has_body {
+    if q.stream.is_some() {
+        let size = http.stream_size(q).unwrap_or(None)
+        match st.send_body(q.stream.unwrap(), size, idle) {
+            Ok(_) => {}
+            Err(e) => {
+                st.release()
+                return Err(e)
+            }
+        }
+    } else if has_body {
         match st.send(q.body, true, dl) {
             Ok(z) => {}
             Err(e) => {
@@ -1032,8 +1160,10 @@ fn send_h2(c: h2.Client, req: http.Request, decode: Option[compression.Limits], 
 
 /// One request as a stream of `c`: like `h2.Client.fetch`, with a cap on the body, `Accept-Encoding` and decoding, and the
 /// headers checked as http/1.1 ones are.
-fn fetch_h2(c: h2.Client, req: http.Request, max_body: usize, decode: Option[compression.Limits], dl: time.Deadline) -> Result[http.Response, h2.Error] uses io, clock {
-    let st = send_h2(c, req, decode, dl)?
+fn fetch_h2(c: h2.Client, req: http.Request, max_body: usize, decode: Option[compression.Limits], idle: time.Duration, dl0: time.Deadline) -> Result[http.Response, h2.Error] uses io, clock {
+    let st = send_h2(c, req, decode, idle, dl0)?
+    // after a streamed body the response has the time to itself
+    let dl = if req.stream.is_some() { time.after(idle) } else { dl0 }
     let head = match st.headers(dl) {
         Ok(x) => x
         Err(e) => {

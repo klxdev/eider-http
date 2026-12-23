@@ -41,7 +41,7 @@ does not parse, a refused or endless redirect.
 - Trust: `pool.system()` reads the CA bundle of the operating system (needs `fs`); `with_tls(secure.client_roots_pem(..))` trusts
   exactly your roots; without either, an https URL is an `Err`. The certificate and the host name are verified (`http/secure`).
   Plain `http://` is HTTP/1.1 only: there is no h2c prior knowledge.
-- Not here: streaming request bodies (`send` reads a response whole, up to `limits.max_body`, 16 MiB; see "Streaming responses"), proxies, a limit on the total number
+- `send` reads a response whole, up to `limits.max_body` (16 MiB); see "Streaming responses". Not here: proxies, a limit on the total number
   of connections per host (a burst of N calls opens N connections), `Retry-After`, a DNS cache (a name is resolved per new
   connection).
 
@@ -68,6 +68,23 @@ while true {
   closes the HTTP/1.1 connection and resets the h2 stream.
 - Redirects, cookies and the retry of a dead pooled connection work as in `send`. No `Accept-Encoding` is added and
   nothing is decoded. Trailers are not reported.
+
+## Streaming requests
+
+`Call.with_source` gives a call a body that is read while it is sent, with `send` and with `open`:
+
+```
+let r = c.send(pool.call("PUT", url).with_source("application/zip", pool.file_source("big.zip".bytes())?))
+```
+
+- `pool.file_source(path)`, `pool.bytes_source(b)`, `pool.once_source(body, size)` for a body that can be read only once, or a
+  `pool.Source` of your own: `size`, and `open`, which starts the body from its beginning. `open` is called for each time the body is sent: again
+  after a 307 or 308 redirect, and when a dead pooled connection is replaced. A body read once can't be sent again: the call fails.
+- With a `size` the request has a `Content-Length`, and a body that comes to more or less fails the call. Without one it goes out
+  chunked over HTTP/1.1.
+- The call's timeout then holds for each piece of the body, for connecting and for the response, not for the call as a whole.
+- A server that answers before it has the whole body (a 413, say) is sent no more of it; its response is returned, and an HTTP/1.1
+  connection is closed after that. A 1xx response stops nothing. `Expect: 100-continue` is not sent.
 
 ## Redirects
 

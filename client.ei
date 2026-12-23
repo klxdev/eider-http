@@ -104,7 +104,10 @@ impl Conn {
         Conn(self.fd, self.addr, self.host, self.lim, self.parser, self.open, self.name, self.port, Some(lim), self.connector, self.sec)
     }
 
-    fn send_request(inout self, req: http.Request, decode: bool, dl: time.Deadline) -> Result[(), String] uses net, io, clock {
+    /// Sends `req`; a body in `req.stream` is read and sent a piece at a time, `idle` (when given)
+    /// being the time each piece has instead of `dl`. True: the server began to answer before it had the
+    /// whole body, so the rest was not sent and the connection can't be used after the response.
+    fn send_request(inout self, req: http.Request, decode: bool, dl: time.Deadline, idle: Option[time.Duration]) -> Result[bool, String] uses net, io, clock {
         if !self.open {
             if self.name.len() > 0 {
                 // made from a name: ask again, the address may have changed
@@ -122,26 +125,102 @@ impl Conn {
         if decode && self.decode.is_some() && sent.header("accept-encoding").is_none() {
             sent.set_header("Accept-Encoding", sys.lit("gzip, deflate, zstd"))
         }
-        let wire = http.write_request(sent, self.host, req.keep_alive)?
-        if !self.transport().send_by(wire, dl) {
-            self.close()
-            return Err(String.from("send: deadline exceeded or connection closed"))
+        match req.stream {
+            Some(body) => {
+                let size = http.stream_size(sent)?
+                let wire = http.write_request_head(sent, self.host, req.keep_alive, size)?
+                if !self.transport().send_by(wire, dl) {
+                    self.close()
+                    return Err(String.from("send: deadline exceeded or connection closed"))
+                }
+                match self.send_stream(body, size, dl, idle) {
+                    Ok(early) => Ok(early)
+                    Err(e) => {
+                        self.close()
+                        Err(e)
+                    }
+                }
+            }
+            None => {
+                let wire = http.write_request(sent, self.host, req.keep_alive)?
+                if !self.transport().send_by(wire, dl) {
+                    self.close()
+                    return Err(String.from("send: deadline exceeded or connection closed"))
+                }
+                Ok(false)
+            }
         }
-        Ok(())
+    }
+
+    fn send_stream(inout self, body: http.Body, size: Option[u64], dl: time.Deadline, idle: Option[time.Duration]) -> Result[bool, String] uses net, io, clock {
+        let mut sent: u64 = 0
+        let pull = body.pull
+        while true {
+            let by = piece_deadline(dl, idle)
+            if self.answered(time.after_ms(0))? { return Ok(true) }
+            let b = match pull(65536, by) {
+                Ok(x) => x
+                Err(e) => { return Err("request body: {e.message}") }
+            }
+            sent += b.len() as u64
+            match size {
+                Some(n) => {
+                    if sent > n { return Err("request body: more than its Content-Length ({n})") }
+                    if b.len() == 0 && sent < n { return Err("request body: ended after {sent} of {n} bytes") }
+                }
+                None => {}
+            }
+            // (chunked: an empty chunk is the end)
+            let wire = if size.is_some() { b } else if b.len() == 0 { sys.lit("0\r\n\r\n") } else { http.chunk(b) }
+            if wire.len() > 0 && !self.transport().send_by(wire, by) {
+                // the server may have refused the rest and closed: its answer says more than our error
+                if self.answered(time.after_ms(1000)).unwrap_or(false) { return Ok(true) }
+                return Err(String.from("send: deadline exceeded or connection closed"))
+            }
+            if b.len() == 0 { return Ok(false) }
+        }
+        Ok(false)
+    }
+
+    /// Whether a response (not a 1xx one) starts to arrive by `dl`; what arrived is the parser's.
+    fn answered(inout self, dl: time.Deadline) -> Result[bool, String] uses net, io, clock {
+        let tr = self.transport()
+        if !tr.wait_readable(dl)? { return Ok(false) }
+        match tr.try_recv(65536)? {
+            Some(b) => {
+                if b.len() == 0 { return Err(String.from("connection closed before a response")) }
+                self.parser.feed(b)
+                Ok(!bytes.starts_with(b, sys.lit("HTTP/1.1 1")))
+            }
+            None => Ok(false)
+        }
     }
 
     /// Sends `req` and reads its response (skipping 1xx interim responses), connecting
     /// first if no connection is up. The connection is closed afterwards when either side
     /// asked for it. On Err the connection is closed too (its state is unknown).
     fn request(inout self, req: http.Request, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
-        self.send_request(req.copy(), true, dl)?
+        let early = self.send_request(req.copy(), true, dl, None)?
+        self.response_of(req, early, dl)
+    }
+
+    /// `request` with a body from `req.stream`, sent a piece at a time (of the size its
+    /// `Content-Length` header says, else chunked). `idle` is the time each piece may take to be read
+    /// and sent, and then the time for the response. A server that answers before it has the whole
+    /// body gets no more of it, and the connection is closed after its response.
+    fn request_stream(inout self, req: http.Request, idle: time.Duration) -> Result[http.Response, String] uses net, io, clock {
+        let early = self.send_request(req.copy(), true, time.after(idle), Some(idle))?
+        self.response_of(req, early, time.after(idle))
+    }
+
+    fn response_of(inout self, req: http.Request, early: bool, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
         let head = req.method.len() == 4 && bytes.eq(req.method, sys.lit("HEAD"))
         while true {
             if head { self.parser.expect_no_body() }
             match self.read_one(dl) {
                 Ok(r) => {
                     if r.status >= 100 && r.status < 200 && r.status != 101 { continue }
-                    if !r.keep_alive || !req.keep_alive { self.close() }
+                    if !r.keep_alive || !req.keep_alive || early { self.close() }
                     match self.decode {
                         Some(lim) => {
                             match compress.decode_response(r, lim) {
@@ -171,7 +250,17 @@ impl Conn {
     /// more than `max_body` bytes is an error from `read_body` (or from here, for a Content-Length
     /// over it). After the body, or to give it up, call `end_body` before anything else.
     fn open_response(inout self, req: http.Request, max_body: usize, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
-        self.send_request(req.copy(), false, dl)?
+        let early = self.send_request(req.copy(), false, dl, None)?
+        self.head_of(req, max_body, early, dl)
+    }
+
+    /// `open_response` with a body from `req.stream`, sent as `request_stream` sends it.
+    fn open_response_stream(inout self, req: http.Request, max_body: usize, idle: time.Duration) -> Result[http.Response, String] uses net, io, clock {
+        let early = self.send_request(req.copy(), false, time.after(idle), Some(idle))?
+        self.head_of(req, max_body, early, time.after(idle))
+    }
+
+    fn head_of(inout self, req: http.Request, max_body: usize, early: bool, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
         self.parser.stream_body(max_body)
         let head = req.method.len() == 4 && bytes.eq(req.method, sys.lit("HEAD"))
         while true {
@@ -180,7 +269,7 @@ impl Conn {
                 Ok(r) => {
                     if r.status >= 100 && r.status < 200 && r.status != 101 { continue }
                     let mut out = r.copy()
-                    if !req.keep_alive { out.keep_alive = false }
+                    if !req.keep_alive || early { out.keep_alive = false }
                     return Ok(out)
                 }
                 Err(e) => {
@@ -301,6 +390,13 @@ impl Conn {
             self.sec = None
             self.open = false
         }
+    }
+}
+
+fn piece_deadline(dl: time.Deadline, idle: Option[time.Duration]) -> time.Deadline uses clock {
+    match idle {
+        Some(d) => time.after(d)
+        None => dl
     }
 }
 

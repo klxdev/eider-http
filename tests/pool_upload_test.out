@@ -1,0 +1,61 @@
+---- HTTP/1.1
+the big body: sum 792825041
+bytes: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+small pieces: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+size not known: 200 3000000 bytes, sum 792825041, content-length -, transfer-encoding chunked, application/x-test
+empty: 200 0 bytes, sum 0, content-length 0, transfer-encoding -, application/x-test
+empty, size not known: 200 0 bytes, sum 0, content-length -, transfer-encoding chunked, application/x-test
+file: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+307: 200 5 bytes, sum 92746592, content-length 5, transfer-encoding -, application/x-test
+303: 200 GET with 0 bytes, content-length -
+connections: 1
+307, read only once: error: the request body can't be sent again: it can be read only once
+too short: error: request body: ended after 3 of 4 bytes
+too long: error: request body: more than its Content-Length (4)
+a body that fails: error: request body: the disk is gone
+after those: 200 4 bytes, sum 3143098, content-length 4, transfer-encoding -, application/x-test
+over the server's limit: 413
+open: 200 9 bytes
+---- HTTP/2
+the big body: sum 792825041
+bytes: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+small pieces: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+size not known: 200 3000000 bytes, sum 792825041, content-length -, transfer-encoding -, application/x-test
+empty: 200 0 bytes, sum 0, content-length 0, transfer-encoding -, application/x-test
+empty, size not known: 200 0 bytes, sum 0, content-length -, transfer-encoding -, application/x-test
+file: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+307: 200 5 bytes, sum 92746592, content-length 5, transfer-encoding -, application/x-test
+303: 200 GET with 0 bytes, content-length -
+connections: 1
+307, read only once: error: the request body can't be sent again: it can be read only once
+too short: error: request body: ended after 3 of 4 bytes
+too long: error: request body: more than its Content-Length (4)
+a body that fails: error: request body: the disk is gone
+after those: 200 4 bytes, sum 3143098, content-length 4, transfer-encoding -, application/x-test
+over the server's limit: 413
+open: 200 9 bytes
+---- on the wire
+a size: 200 ok
+idle connections: 1
+  PUT /x HTTP/1.1
+  Content-Type: text/plain
+  Accept-Encoding: gzip, deflate, zstd
+  Content-Length: 11
+  
+  hello world
+chunked: 200 ok
+idle connections: 1
+  PUT /x HTTP/1.1
+  Content-Type: text/plain
+  Accept-Encoding: gzip, deflate, zstd
+  Transfer-Encoding: chunked
+  
+  6
+  hello 
+  5
+  world
+  0
+  
+  
+answered early: 403 no
+sending went on after 100: true, idle connections: 0

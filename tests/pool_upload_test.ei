@@ -1,0 +1,232 @@
+// http/pool: request bodies sent as they are read (`Call.with_source`), over HTTP/1.1 and h2: known and unknown sizes,
+// files, redirects that send the body again, bodies that are too short or too long, a server that answers before it
+// has the whole body, and what goes over the wire.
+
+import core.sys
+import std.bytes
+import std.fd
+import std.fs
+import std.io
+import std.net
+import std.stream
+import std.sync
+import std.task
+import std.time
+import http
+import http.h2
+import http.pool
+import http.router
+import http.secure
+import http.server
+import http.sock
+
+const BIG: usize = 3000000
+
+fn big() -> List[u8] {
+    let mut b: List[u8] = List.new()
+    for i in 0..BIG { b.push(((i * 7) % 251) as u8) }
+    b
+}
+
+fn sum(b: List[u8]) -> u64 {
+    let mut s: u64 = 0
+    for c in b { s = (s * 31 + (c as u64)) % 1000000007 }
+    s
+}
+
+/// A body given in pieces of `step` bytes, whatever size is asked for (at most that).
+fn stepped(b: List[u8], step: usize) -> http.Body {
+    let at = sync.lock(0 as usize)
+    http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
+        let n = if step < max { step } else { max }
+        Ok(at.modify(|inout i: usize| -> List[u8] {
+            let to = if b.len() - i < n { b.len() } else { i + n }
+            let out = bytes.slice(b, i, to)
+            i = to
+            out
+        }))
+    })
+}
+
+fn failing() -> http.Body {
+    let n = sync.lock(0 as i32)
+    http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
+        let first = n.modify(|inout x: i32| -> bool {
+            x += 1
+            x == 1
+        })
+        if first { return Ok("some".bytes()) }
+        Err(stream.error(stream.Other, "the disk is gone"))
+    })
+}
+
+fn app() -> http.Handler uses io, clock {
+    let mut r = router.new()
+    r.post("/in", |q: http.Request| -> http.Response {
+        let te = String.from_bytes(q.header("transfer-encoding").unwrap_or("-".bytes())).unwrap()
+        let cl = String.from_bytes(q.header("content-length").unwrap_or("-".bytes())).unwrap()
+        let ct = String.from_bytes(q.header("content-type").unwrap_or("-".bytes())).unwrap()
+        let s = sum(q.body)
+        let t = "{q.body.len()} bytes, sum {s}, content-length {cl}, transfer-encoding {te}, {ct}"
+        http.respond(200, "text/plain", t.bytes())
+    })
+    for (path, code) in [("/again", 307 as i32), ("/see", 303 as i32)] {
+        r.post(path, |q: http.Request| -> http.Response {
+            let mut x = http.text(code, "")
+            x.set_header("Location", if code == 307 { "/in".bytes() } else { "/got".bytes() })
+            x
+        })
+    }
+    r.get("/got", |q: http.Request| -> http.Response {
+        let cl = String.from_bytes(q.header("content-length").unwrap_or("-".bytes())).unwrap()
+        let t = "GET with {q.body.len()} bytes, content-length {cl}"
+        http.respond(200, "text/plain", t.bytes())
+    })
+    router.handler(r)
+}
+
+fn show(what: str, r: Result[http.Response, String]) uses io {
+    match r {
+        Ok(x) => {
+            let t = String.from_bytes(x.body).unwrap()
+            print("{what}: {x.status} {t}")
+        }
+        Err(e) => print("{what}: error: {e}")
+    }
+}
+
+fn served(label: str, h2on: bool) uses io, net, clock, threads, fs {
+    print("---- {label}")
+    let mut cfg = server.config()
+    cfg.log = None
+    cfg.limits.max_body = 5000000
+    let tls = secure.server_from_files(String.from("tests/pki/edchain.pem"), String.from("tests/pki/ed.key")).unwrap()
+    cfg.secure = Some(if h2on { tls.with_h2().acceptor() } else { tls.acceptor() })
+    if h2on {
+        let mut o = h2.options()
+        o.max_body = 5000000
+        cfg.h2 = Some(o)
+    }
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let h = app()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats { srv.serve(h, t).unwrap() })
+    let trust = secure.client_roots_pem(fs.read(sys.lit("tests/pki/root.pem")).unwrap()).unwrap()
+    let c = pool.new().with_tls(trust).with_base("https://127.0.0.1:{srv.port()}".bytes())
+    let post = |path: str, s: pool.Source| -> Result[http.Response, String] { c.send(pool.call("POST", path.bytes()).with_source("application/x-test", s)) }
+    let b = big()
+    let want = sum(b)
+    print("the big body: sum {want}")
+    show("bytes", post("/in", pool.bytes_source(b)))
+    show("small pieces", post("/in", pool.Source(Some(BIG as u64), || -> Result[http.Body, String] { Ok(stepped(b, 1000)) })))
+    show("size not known", post("/in", pool.Source(None, || -> Result[http.Body, String] { Ok(stepped(b, 50000)) })))
+    show("empty", post("/in", pool.bytes_source(List.new())))
+    show("empty, size not known", post("/in", pool.once_source(stepped(List.new(), 1), None)))
+    let path = "target/upload_test_{srv.port()}".bytes()
+    let w = fs.write(path, b).unwrap()
+    show("file", post("/in", pool.file_source(path).unwrap()))
+    let x = fs.remove_all(path)
+    show("307", post("/again", pool.bytes_source("again".bytes())))
+    show("303", post("/see", pool.bytes_source("gone".bytes())))
+    let n0 = c.stats().opened
+    print("connections: {n0}")
+    show("307, read only once", post("/again", pool.once_source(stepped("once".bytes(), 10), Some(4))))
+    show("too short", post("/in", pool.once_source(stepped("abc".bytes(), 10), Some(4))))
+    show("too long", post("/in", pool.once_source(stepped("abcde".bytes(), 10), Some(4))))
+    show("a body that fails", post("/in", pool.once_source(failing(), None)))
+    show("after those", post("/in", pool.bytes_source("fine".bytes())))
+    // more than the server takes: it answers without waiting for the rest
+    let huge = |_n: i32| -> pool.Source { pool.Source(Some(400000000), || -> Result[http.Body, String] {
+        let piece = b
+        Ok(http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] { Ok(bytes.slice(piece, 0, max)) }))
+    }) }
+    match post("/in", huge(0)) {
+        Ok(r) => print("over the server's limit: {r.status}")
+        Err(e) => print("over the server's limit: error: {e}")
+    }
+    // the response of a streamed request, itself streamed
+    match c.open(pool.call("POST", "/in".bytes()).with_source("application/x-test", pool.bytes_source("both ways".bytes()))) {
+        Ok(o) => {
+            let mut body = o.body.copy()
+            let first = body.read(7).unwrap()
+            let t = String.from_bytes(first).unwrap()
+            print("open: {o.head.status} {t}")
+            body.close()
+        }
+        Err(e) => print("open: error: {e}")
+    }
+    c.close()
+    tok.cancel()
+    let st = th.join()
+}
+
+/// A server that takes one connection, reads until it has seen `until`, answers and prints what it got.
+fn raw(label: str, until: str, answer: str, s: pool.Source) uses io, net, clock, threads {
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let th = spawn(|| -> List[u8] {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let mut got: List[u8] = List.new()
+        while bytes.find(got, sys.lit(until), 0).is_none() {
+            match fd.read_by(c.fd.fd, 4096, time.after_ms(10000)) {
+                Ok(Some(b)) => {
+                    if b.len() == 0 { break }
+                    bytes.append(inout got, b)
+                }
+                _ => { break }
+            }
+        }
+        let z = sock.send_by(c.fd.fd, sys.lit(answer), time.after_ms(10000))
+        // what still comes is dropped until the client closes
+        sock.linger_close(c.fd.fd, time.after_ms(5000))
+        got
+    })
+    let c = pool.new()
+    show(label, c.send(pool.call("PUT", "http://127.0.0.1:{port}/x".bytes()).with_source("text/plain", s).with_timeout(time.seconds(10))))
+    let idle = c.stats().idle
+    print("idle connections: {idle}")
+    let wire = bytes.split(th.join(), 10)
+    for l in wire {
+        let t = String.from_bytes(if bytes.ends_with(l, sys.lit("\r")) { bytes.slice(l, 0, l.len() - 1) } else { l }).unwrap()
+        if bytes.find(l, "Host: ".bytes(), 0).is_none() { print("  {t}") }
+    }
+}
+
+fn main() uses io, net, clock, threads, fs {
+    served("HTTP/1.1", false)
+    served("HTTP/2", true)
+    print("---- on the wire")
+    raw("a size", "hello world", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", pool.once_source(stepped("hello world".bytes(), 6), Some(11)))
+    raw("chunked", "0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", pool.once_source(stepped("hello world".bytes(), 6), None))
+    // an endless body, refused after its head: an interim response first, which does not stop the sending
+    let slow = pool.Source(None, || -> Result[http.Body, String] {
+        Ok(http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
+            time.sleep_ms(5)
+            Ok("x".bytes())
+        }))
+    })
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let th = spawn(|| -> bool {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let a = sock.send_by(c.fd.fd, sys.lit("HTTP/1.1 100 Continue\r\n\r\n"), time.after_ms(1000))
+        time.sleep_ms(100)
+        let mut seen: usize = 0
+        while seen < 600 {
+            match fd.read_by(c.fd.fd, 4096, time.after_ms(5000)) {
+                Ok(Some(b)) => { if b.len() == 0 { return false }
+                    seen += b.len() }
+                _ => { return false }
+            }
+        }
+        let z = sock.send_by(c.fd.fd, sys.lit("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno"), time.after_ms(1000))
+        sock.linger_close(c.fd.fd, time.after_ms(5000))
+        true
+    })
+    let c = pool.new()
+    show("answered early", c.send(pool.call("PUT", "http://127.0.0.1:{port}/x".bytes()).with_source("text/plain", slow)))
+    let idle = c.stats().idle
+    let sent = th.join()
+    print("sending went on after 100: {sent}, idle connections: {idle}")
+}

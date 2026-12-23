@@ -722,6 +722,50 @@ impl Stream {
         Ok(())
     }
 
+    /// Sends the bytes of `body` a piece at a time, then ends the sending side. `size`: what it must
+    /// come to. `idle` is the time each piece may take to be read and sent. True: the server answered
+    /// without waiting for the rest, which was not sent (`answered_early`). On an error of the body
+    /// itself (`ERR_INVALID`) the stream is reset.
+    fn send_body(self, body: http.Body, size: Option[u64], idle: time.Duration) -> Result[bool, Error] uses io, clock {
+        let pull = body.pull
+        let mut sent: u64 = 0
+        while true {
+            let dl = time.after(idle)
+            let mut wrong: Option[String] = None
+            let b = match pull(65536, dl) {
+                Ok(x) => x
+                Err(e) => {
+                    wrong = Some("request body: {e.message}")
+                    List.new()
+                }
+            }
+            sent += b.len() as u64
+            match size {
+                Some(n) => {
+                    if sent > n { wrong = Some("request body: more than its Content-Length ({n})") }
+                    if wrong.is_none() && b.len() == 0 && sent < n { wrong = Some("request body: ended after {sent} of {n} bytes") }
+                }
+                None => {}
+            }
+            match wrong {
+                Some(why) => {
+                    self.reset(h2frame.CANCEL)
+                    return Err(Error(ERR_INVALID, 0, why))
+                }
+                None => {}
+            }
+            match self.send(b, b.len() == 0, dl) {
+                Ok(z) => {}
+                Err(e) => {
+                    if answered_early(e) { return Ok(true) }
+                    return Err(e)
+                }
+            }
+            if b.len() == 0 { return Ok(false) }
+        }
+        Ok(false)
+    }
+
     /// Ends the stream's sending side with an empty DATA frame.
     fn finish(self) -> Result[(), Error] uses io, clock {
         let c = self.conn
