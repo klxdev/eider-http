@@ -1,0 +1,253 @@
+// http/pool `open`: response bodies read a piece at a time. Hostile and truncated HTTP/1.1 responses from a
+// raw server (every framing), then the Eider server over https: HTTP/1.1 and h2, a body larger than the
+// stream window read in small pieces, closing early, reuse, redirects and HEAD.
+
+import core.sys
+import std.bytes
+import std.fd
+import std.fs
+import std.io
+import std.net
+import std.stream
+import std.sync
+import std.task
+import std.time
+import http
+import http.router
+import http.server
+import http.h2
+import http.pool
+import http.secure
+import http.sock
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn num(n: i64) -> String { String.from_int(n) }
+
+fn url(scheme: str, port: i32, path: str) -> List[u8] {
+    let mut u = String.from(scheme)
+    u.push_str("://127.0.0.1:")
+    u.append(num(port as i64))
+    u.push_str(path)
+    u.bytes()
+}
+
+fn line(label: str, value: String) uses io {
+    let mut t = String.from(label)
+    t.push_str(": ")
+    t.append(value)
+    print(t)
+}
+
+/// Reads `body` to its end in pieces of at most `max`: the bytes, and how it ended.
+fn drain(inout body: pool.Incoming, max: usize) -> (List[u8], String) uses io, clock {
+    let mut all: List[u8] = List.new()
+    while true {
+        match body.read(max) {
+            Ok(b) => {
+                if b.len() == 0 { return (all, String.from("end")) }
+                if b.len() > max { return (all, String.from("piece over max")) }
+                bytes.append(inout all, b)
+            }
+            Err(e) => {
+                let mut why = String.from("")
+                why.push_str(if e.kind == stream.UnexpectedEof { "UnexpectedEof" } else if e.kind == stream.InvalidData { "InvalidData" } else if e.kind == stream.TimedOut { "TimedOut" } else if e.kind == stream.NotConnected { "NotConnected" } else { "Other" })
+                return (all, why)
+            }
+        }
+    }
+    (all, String.from("unreachable"))
+}
+
+// ---- a raw server: one connection per case
+
+fn raw(label: str, method: str, response: str) uses io, net, clock, threads {
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let wire = lit(response)
+    let th = spawn(|| -> i32 {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let r = fd.read_by(c.fd.fd, 4096, time.after_ms(10000))
+        let z = sock.send_by(c.fd.fd, wire, time.after_ms(10000))
+        let y = fd.close(c.fd.fd)
+        0
+    })
+    let c = pool.new()
+    match c.open(pool.call(method, url("http", port, "/x"))) {
+        Ok(o) => {
+            let mut b = o.body.copy()
+            let (got, how) = drain(inout b, 3)
+            let mut t = num(o.head.status as i64)
+            t.push_str(" [")
+            t.append(sys.to_string(got))
+            t.push_str("] ")
+            t.append(how)
+            // the error stays, and close after it is harmless
+            let (more, again) = drain(inout b, 3)
+            t.push_str(", again ")
+            t.append(again)
+            b.close()
+            line(label, t)
+        }
+        Err(e) => { line(label, String.from("open failed")) }
+    }
+    let j = th.join()
+    c.close()
+}
+
+fn hostile() uses io, net, clock, threads {
+    print("-- framing, whole and cut")
+    raw("length", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")
+    raw("length cut", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234")
+    raw("length, nothing", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+    raw("length, extra bytes", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcHTTP/1.1 500 X\r\n\r\n")
+    raw("chunked", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5;a=b\r\npedia\r\n0\r\nX: y\r\n\r\n")
+    raw("chunked, no last chunk", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n")
+    raw("chunked, cut in a chunk", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nwiki")
+    raw("chunked, cut in trailers", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n0\r\n")
+    raw("chunked, bad size", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\nzz\r\n")
+    raw("chunked, huge size", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n")
+    raw("chunked, no CRLF", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabcd\r\n0\r\n\r\n")
+    raw("until close", "GET", "HTTP/1.1 200 OK\r\n\r\nall of it")
+    raw("no body", "GET", "HTTP/1.1 204 No Content\r\n\r\n")
+    raw("HEAD", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+    raw("interim first", "GET", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    raw("two lengths", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab")
+    raw("head cut", "GET", "HTTP/1.1 200 OK\r\nContent-Le")
+}
+
+// ---- a slow server: a read that times out can be tried again
+
+fn slow() uses io, net, clock, threads {
+    print("-- timeouts")
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let go = sync.lock(false)
+    let th = spawn(|| -> i32 {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let r = fd.read_by(c.fd.fd, 4096, time.after_ms(10000))
+        let z = sock.send_by(c.fd.fd, lit("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc"), time.after_ms(10000))
+        let dl = time.after_ms(10000)
+        while !go.modify(|inout g: bool| -> bool { g }) && !dl.expired() { time.sleep_ms(2) }
+        let w = sock.send_by(c.fd.fd, lit("def"), time.after_ms(10000))
+        let y = fd.close(c.fd.fd)
+        0
+    })
+    let c = pool.new()
+    let o = c.open(pool.call("GET", url("http", port, "/x"))).unwrap()
+    let mut b = o.body.copy()
+    line("first", sys.to_string(b.read(100).unwrap()))
+    match b.read_by(100, time.after_ms(50)) {
+        Ok(x) => print("read something")
+        Err(e) => line("quiet", String.from(if e.kind == stream.TimedOut { "TimedOut" } else { "Other" }))
+    }
+    go.modify(|inout g: bool| -> () { g = true })
+    let (rest, how) = drain(inout b, 100)
+    line("rest", sys.to_string(rest))
+    line("ended", how)
+    let j = th.join()
+    c.close()
+}
+
+// ---- the Eider server
+
+const BIG: i32 = 300000
+
+fn app() -> http.Handler {
+    let mut r = router.new()
+    r.get("/hello", |q: http.Request| -> http.Response { http.text(200, "hello") })
+    r.get("/moved", |q: http.Request| -> http.Response {
+        let mut x = http.text(302, "see there")
+        x.set_header("Location", lit("/hello"))
+        x
+    })
+    r.get("/empty", |q: http.Request| -> http.Response { http.response(204) })
+    r.get("/big", |q: http.Request| -> http.Response {
+        let mut b: List[u8] = List.new()
+        for i in 0..BIG { b.push(((i * 7) % 251) as u8) }
+        http.respond(200, "application/octet-stream", b)
+    })
+    router.handler(r)
+}
+
+fn right(got: List[u8]) -> bool {
+    if got.len() != (BIG as usize) { return false }
+    for i in 0..BIG {
+        if got[i as usize] != ((i * 7) % 251) as u8 { return false }
+    }
+    true
+}
+
+fn served(label: str, h2on: bool) uses io, net, clock, threads, fs {
+    print(label)
+    let mut cfg = server.config()
+    cfg.log = None
+    let tls = secure.server_from_files(String.from("tests/pki/edchain.pem"), String.from("tests/pki/ed.key")).unwrap()
+    cfg.secure = Some(if h2on { tls.with_h2().acceptor() } else { tls.acceptor() })
+    if h2on { cfg.h2 = Some(h2.options()) }
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let h = app()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats { srv.serve(h, t).unwrap() })
+    let port = srv.port()
+    let trust = secure.client_roots_pem(fs.read(sys.lit("tests/pki/root.pem")).unwrap()).unwrap()
+    let c = pool.new().with_tls(trust)
+
+    let o = c.open(pool.call("GET", url("https", port, "/big"))).unwrap()
+    line("protocol", num(o.head.version as i64))
+    let mut b = o.body.copy()
+    let (got, how) = drain(inout b, 1000)
+    line("big", how)
+    print(right(got))
+    // read to the end: the connection is free again
+    line("then", sys.to_string(c.get(url("https", port, "/hello")).unwrap().body))
+    line("opened", num(c.stats().opened))
+
+    let o2 = c.open(pool.call("GET", url("https", port, "/big"))).unwrap()
+    let mut b2 = o2.body.copy()
+    let first = b2.read(10).unwrap()
+    line("first bytes", num(first.len() as i64))
+    b2.close()
+    b2.close()
+    let (none, closed) = drain(inout b2, 10)
+    line("after close", closed)
+    line("then", sys.to_string(c.get(url("https", port, "/hello")).unwrap().body))
+    line("opened", num(c.stats().opened))
+
+    // eight given up early must not use up streams or the connection's window
+    for i in 0..(8 as i32) {
+        let x = c.open(pool.call("GET", url("https", port, "/big"))).unwrap()
+        x.body.close()
+    }
+    let o3 = c.open(pool.call("GET", url("https", port, "/big"))).unwrap()
+    let mut b3 = o3.body.copy()
+    let (got3, how3) = drain(inout b3, 65536)
+    line("after eight closed", how3)
+    print(right(got3))
+
+    let o4 = c.open(pool.call("GET", url("https", port, "/moved"))).unwrap()
+    let mut b4 = o4.body.copy()
+    let (got4, how4) = drain(inout b4, 100)
+    line("redirected", sys.to_string(got4))
+
+    let o5 = c.open(pool.call("HEAD", url("https", port, "/big"))).unwrap()
+    let mut b5 = o5.body.copy()
+    let (got5, how5) = drain(inout b5, 100)
+    line("head bytes", num(got5.len() as i64))
+    let o6 = c.open(pool.call("GET", url("https", port, "/empty"))).unwrap()
+    let mut b6 = o6.body.copy()
+    let (got6, how6) = drain(inout b6, 100)
+    line("empty", how6)
+
+    c.close()
+    tok.cancel()
+    let z = th.join()
+}
+
+fn main() uses io, net, clock, threads, fs {
+    hostile()
+    slow()
+    served("-- https, HTTP/1.1", false)
+    served("-- https, h2", true)
+}

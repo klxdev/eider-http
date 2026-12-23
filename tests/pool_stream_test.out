@@ -1,0 +1,53 @@
+-- framing, whole and cut
+length: 200 [0123456789] end, again end
+length cut: 200 [01234] UnexpectedEof, again UnexpectedEof
+length, nothing: 200 [] UnexpectedEof, again UnexpectedEof
+length, extra bytes: 200 [abc] end, again end
+chunked: 200 [wikipedia] end, again end
+chunked, no last chunk: 200 [wiki] UnexpectedEof, again UnexpectedEof
+chunked, cut in a chunk: 200 [wiki] UnexpectedEof, again UnexpectedEof
+chunked, cut in trailers: 200 [wiki] UnexpectedEof, again UnexpectedEof
+chunked, bad size: 200 [wiki] InvalidData, again InvalidData
+chunked, huge size: 200 [] InvalidData, again InvalidData
+chunked, no CRLF: 200 [ab] InvalidData, again InvalidData
+until close: 200 [all of it] end, again end
+no body: 204 [] end, again end
+HEAD: 200 [] end, again end
+interim first: 200 [ok] end, again end
+two lengths: open failed
+head cut: open failed
+-- timeouts
+first: abc
+quiet: TimedOut
+rest: def
+ended: end
+-- https, HTTP/1.1
+protocol: 11
+big: end
+true
+then: hello
+opened: 1
+first bytes: 10
+after close: NotConnected
+then: hello
+opened: 2
+after eight closed: end
+true
+redirected: hello
+head bytes: 0
+empty: end
+-- https, h2
+protocol: 20
+big: end
+true
+then: hello
+opened: 1
+first bytes: 10
+after close: NotConnected
+then: hello
+opened: 1
+after eight closed: end
+true
+redirected: hello
+head bytes: 0
+empty: end

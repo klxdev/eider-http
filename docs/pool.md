@@ -41,9 +41,33 @@ does not parse, a refused or endless redirect.
 - Trust: `pool.system()` reads the CA bundle of the operating system (needs `fs`); `with_tls(secure.client_roots_pem(..))` trusts
   exactly your roots; without either, an https URL is an `Err`. The certificate and the host name are verified (`http/secure`).
   Plain `http://` is HTTP/1.1 only: there is no h2c prior knowledge.
-- Not here: streaming bodies (a response is read whole, up to `limits.max_body`, 16 MiB), proxies, a limit on the total number
+- Not here: streaming request bodies (`send` reads a response whole, up to `limits.max_body`, 16 MiB; see "Streaming responses"), proxies, a limit on the total number
   of connections per host (a burst of N calls opens N connections), `Retry-After`, a DNS cache (a name is resolved per new
   connection).
+
+## Streaming responses
+
+`open` is `send` that returns when the final response's head is there:
+
+```
+let o = c.open(pool.call("GET", url))?       // o.head: status and headers
+let mut body = o.body
+while true {
+    let piece = body.read(65536)?            // empty at the end
+    if piece.len() == 0 { break }
+    ...
+}
+```
+
+- Nothing is read from the network until it is asked for, so a slow reader slows the server down (TCP, or the h2 window);
+  what is buffered is bounded by one read (HTTP/1.1) or the stream window (h2). `limits.max_body` does not apply.
+- The call's timeout covers everything up to the head, then each read by itself (`read_by` may set an earlier deadline). A
+  `TimedOut` leaves the body readable; another error ends it. A cut body is an error, except for an HTTP/1 response over
+  plain http with neither Content-Length nor chunking, which ends where the server closes.
+- Read the body to its end or `close` it: until then it holds its connection (HTTP/1.1) or stream (h2). Closing early
+  closes the HTTP/1.1 connection and resets the h2 stream.
+- Redirects, cookies and the retry of a dead pooled connection work as in `send`. No `Accept-Encoding` is added and
+  nothing is decoded. Trailers are not reported.
 
 ## Redirects
 
@@ -89,4 +113,5 @@ both sides, a pooled connection the server closed, a pooled connection that dies
 wait for each other, redirect statuses, chains, loops and limits, credentials across origins, cookies, base URL, default
 headers, deadlines, gzip) and `tests/pool_tls_test.ei` (https: h2 multiplexing with calls that wait for each other, bodies, HEAD,
 body limit, redirects and cookies over h2, replacement of the h2 connection, HTTP/1.1 over TLS, `with_h2(false)`, verification
-failures, the https to http downgrade).
+failures, the https to http downgrade). `tests/pool_stream_test.ei` covers `open`: every framing whole, cut and malformed
+from a raw server, a read that times out, and large bodies, early close and reuse over HTTP/1.1 and h2.

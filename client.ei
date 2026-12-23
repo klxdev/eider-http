@@ -29,6 +29,7 @@ import core.sys
 import std.bytes
 import std.fd
 import std.net
+import std.stream
 import std.time
 import http
 import http.parse
@@ -103,10 +104,7 @@ impl Conn {
         Conn(self.fd, self.addr, self.host, self.lim, self.parser, self.open, self.name, self.port, Some(lim), self.connector, self.sec)
     }
 
-    /// Sends `req` and reads its response (skipping 1xx interim responses), connecting
-    /// first if no connection is up. The connection is closed afterwards when either side
-    /// asked for it. On Err the connection is closed too (its state is unknown).
-    fn request(inout self, req: http.Request, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
+    fn send_request(inout self, req: http.Request, decode: bool, dl: time.Deadline) -> Result[(), String] uses net, io, clock {
         if !self.open {
             if self.name.len() > 0 {
                 // made from a name: ask again, the address may have changed
@@ -121,7 +119,7 @@ impl Conn {
             self.open = true
         }
         let mut sent = req.copy()
-        if self.decode.is_some() && sent.header("accept-encoding").is_none() {
+        if decode && self.decode.is_some() && sent.header("accept-encoding").is_none() {
             sent.set_header("Accept-Encoding", sys.lit("gzip, deflate, zstd"))
         }
         let wire = http.write_request(sent, self.host, req.keep_alive)?
@@ -129,6 +127,14 @@ impl Conn {
             self.close()
             return Err(String.from("send: deadline exceeded or connection closed"))
         }
+        Ok(())
+    }
+
+    /// Sends `req` and reads its response (skipping 1xx interim responses), connecting
+    /// first if no connection is up. The connection is closed afterwards when either side
+    /// asked for it. On Err the connection is closed too (its state is unknown).
+    fn request(inout self, req: http.Request, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
+        self.send_request(req.copy(), true, dl)?
         let head = req.method.len() == 4 && bytes.eq(req.method, sys.lit("HEAD"))
         while true {
             if head { self.parser.expect_no_body() }
@@ -157,6 +163,100 @@ impl Conn {
             }
         }
         Err(String.from("unreachable"))
+    }
+
+    /// Sends `req` and returns the response's head (status and headers, an empty body), leaving the
+    /// body on the connection for `read_body`: it is never held whole, and nothing is read from the
+    /// socket until it is asked for. No `Accept-Encoding` is added and nothing is decoded. A body of
+    /// more than `max_body` bytes is an error from `read_body` (or from here, for a Content-Length
+    /// over it). After the body, or to give it up, call `end_body` before anything else.
+    fn open_response(inout self, req: http.Request, max_body: usize, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {
+        self.send_request(req.copy(), false, dl)?
+        self.parser.stream_body(max_body)
+        let head = req.method.len() == 4 && bytes.eq(req.method, sys.lit("HEAD"))
+        while true {
+            if head { self.parser.expect_no_body() }
+            match self.read_one(dl) {
+                Ok(r) => {
+                    if r.status >= 100 && r.status < 200 && r.status != 101 { continue }
+                    let mut out = r.copy()
+                    if !req.keep_alive { out.keep_alive = false }
+                    return Ok(out)
+                }
+                Err(e) => {
+                    self.close()
+                    return Err(e)
+                }
+            }
+        }
+        Err(String.from("unreachable"))
+    }
+
+    /// 1 to `max` bytes of the body `open_response` left, waiting until `dl`; empty at its end. A
+    /// `TimedOut` leaves the response as it was, so it can be read again; any other error (a bad or
+    /// truncated body, a lost connection) closes the connection.
+    fn read_body(inout self, max: usize, dl: time.Deadline) -> Result[List[u8], stream.Error] uses net, io, clock {
+        if max == 0 { return Err(stream.error(stream.InvalidInput, "read of 0 bytes")) }
+        let mut received = false
+        while true {
+            match self.parser.body_next(max) {
+                parse.Data(b) => { return Ok(b) }
+                parse.End => { return Ok(List.new()) }
+                parse.Broken(st, why) => {
+                    self.close()
+                    return Err(stream.error_text(stream.InvalidData, bad(why)))
+                }
+                parse.Wait => {}
+            }
+            if !self.open { return Err(stream.error(stream.NotConnected, "the connection is closed")) }
+            // a peer that keeps sending framing and no data must not outlast the deadline
+            if received && dl.expired() { return Err(stream.error(stream.TimedOut, "response body: deadline exceeded")) }
+            let tr = self.transport()
+            match tr.wait_readable(dl) {
+                Ok(ready) => {
+                    if !ready { return Err(stream.error(stream.TimedOut, "response body: deadline exceeded")) }
+                }
+                Err(e) => {
+                    self.close()
+                    return Err(stream.error_text(stream.Other, e))
+                }
+            }
+            match tr.try_recv(65536) {
+                Ok(Some(b)) => {
+                    received = true
+                    if b.len() == 0 {
+                        match self.parser.eof() {
+                            parse.Done(m) => {}
+                            _ => {
+                                self.close()
+                                return Err(stream.error(stream.UnexpectedEof, "connection closed before the end of the response body"))
+                            }
+                        }
+                    } else {
+                        self.parser.feed(b)
+                    }
+                }
+                Ok(None) => { received = true }
+                Err(e) => {
+                    self.close()
+                    return Err(stream.error_text(stream.ConnectionReset, e))
+                }
+            }
+        }
+        Err(stream.error(stream.Other, "unreachable"))
+    }
+
+    /// Whether the body `open_response` left has been read to its end.
+    fn body_done(self) -> bool { self.parser.body_done() && self.parser.idle_phase() }
+
+    /// Ends a streamed response: the connection stays up for the next request when the body was read
+    /// to its end, `keep_alive` (the response's) is true and nothing else arrived; else it is closed.
+    fn end_body(inout self, keep_alive: bool) uses io {
+        if !keep_alive || !self.body_done() || self.parser.buffered() > 0 {
+            self.close()
+            return
+        }
+        self.parser = parse.responses(self.lim)
     }
 
     fn read_one(inout self, dl: time.Deadline) -> Result[http.Response, String] uses net, io, clock {

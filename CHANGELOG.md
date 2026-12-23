@@ -3,6 +3,11 @@
 eider-http's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## Unreleased
+
+- **`pool.Client.open`: streamed response bodies**, over HTTP/1.1 and h2. It returns the response's head and a `pool.Incoming` (a `stream.Reader` with `close`) that reads the body a piece at a time, with no size limit and no decoding (docs/pool.md "Streaming responses").
+- `client.Conn` gained `open_response`, `read_body`, `body_done` and `end_body`; `parse.Parser` gained `stream_body`, `body_done` and `idle_phase`. Nothing existing changes behaviour.
+
 ## 0.10.0
 
 For Eider 0.10: the version and the `eider` series move to 0.10 with the toolchain; no source changes.

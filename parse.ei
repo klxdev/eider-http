@@ -160,6 +160,18 @@ impl Parser {
         Data(out)
     }
 
+    /// Streams the bodies of the responses that follow (responses only): `next` reports a response
+    /// as `Done` once its head is complete (`streaming` set, an empty body) and the body is read
+    /// with `body_next`; after `eof` on a response read until close, `body_next` hands out the rest.
+    /// A body of more than `max_body` bytes is refused. A response without a body is reported whole.
+    fn stream_body(inout self, max_body: usize) { self.plan = |method: List[u8], path: List[u8]| -> http.Plan { http.Plan(max_body, true) } }
+
+    /// A streamed body has been handed out to its end (also true when no body is under way).
+    fn body_done(self) -> bool { !self.in_stream && self.chunk.len() == 0 }
+
+    /// The parser is between messages (whatever is buffered belongs to the next one).
+    fn idle_phase(self) -> bool { self.phase == HEAD }
+
     /// The next response answers a HEAD request (it has no body whatever its headers say).
     fn expect_no_body(inout self) { self.no_body = true }
 
@@ -183,9 +195,16 @@ impl Parser {
         if self.phase == FAILED { return Bad(self.bad_status, self.bad_why) }
         if self.phase == UNTIL_EOF {
             let rest = bytes.slice(self.buf, self.pos, self.buf.len())
-            bytes.append(inout self.m.body, rest)
             self.pos = self.buf.len()
-            if self.m.body.len() > self.lim.max_body { return fail(inout self, 413, "body too large") }
+            if self.streaming {
+                self.got += rest.len()
+                if self.got > self.max { return fail(inout self, 413, "body too large") }
+                bytes.append(inout self.chunk, rest)
+                self.in_stream = false
+            } else {
+                bytes.append(inout self.m.body, rest)
+                if self.m.body.len() > self.lim.max_body { return fail(inout self, 413, "body too large") }
+            }
             self.m.keep_alive = false
             return finish(inout self)
         }
@@ -272,9 +291,15 @@ fn advance(inout p: Parser) -> Step {
         } else {
             // UNTIL_EOF: everything until the peer closes
             let start = p.pos
-            for i in start..p.buf.len() { p.m.body.push(p.buf[i]) }
+            if p.streaming {
+                p.got += p.buf.len() - start
+                if p.got > p.max { return fail(inout p, 413, "body too large") }
+                for i in start..p.buf.len() { p.chunk.push(p.buf[i]) }
+            } else {
+                for i in start..p.buf.len() { p.m.body.push(p.buf[i]) }
+                if p.m.body.len() > p.lim.max_body { return fail(inout p, 413, "body too large") }
+            }
             p.pos = p.buf.len()
-            if p.m.body.len() > p.lim.max_body { return fail(inout p, 413, "body too large") }
             return More
         }
     }
@@ -571,7 +596,13 @@ fn framing(inout p: Parser) -> Option[Step] {
     }
     if p.response && (p.no_body || http.bodyless(p.m.status)) { return Some(finish(inout p)) }
     // the route's say over the body, now that the head is known and before a body byte is read
-    if !p.response {
+    // (a response's plan is the one `stream_body` set, or none)
+    if p.response {
+        let decide = p.plan
+        let pl = decide(List.new(), List.new())
+        if pl.max_body > 0 { p.max = pl.max_body }
+        p.streaming = pl.stream
+    } else {
         let (path, q) = http.split_target(p.m.target)
         let decide = p.plan
         let pl = decide(p.m.method, path)
@@ -587,7 +618,7 @@ fn framing(inout p: Parser) -> Option[Step] {
             if p.response {
                 p.phase = UNTIL_EOF
                 p.m.keep_alive = false
-                return None
+                return stream_head(inout p)
             }
             return Some(fail(inout p, 400, "the final transfer coding is not chunked"))
         }
@@ -609,12 +640,12 @@ fn framing(inout p: Parser) -> Option[Step] {
     if p.response {
         p.phase = UNTIL_EOF
         p.m.keep_alive = false
-        return None
+        return stream_head(inout p)
     }
     Some(finish(inout p))
 }
 
-/// A streamed request's head is reported now, its body to follow (see `Parser.set_plan`).
+/// A streamed message's head is reported now, its body to follow (see `Parser.set_plan`).
 fn stream_head(inout p: Parser) -> Option[Step] {
     if !p.streaming { return None }
     p.in_stream = true
