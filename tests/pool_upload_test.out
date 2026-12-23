@@ -6,6 +6,7 @@ size not known: 200 3000000 bytes, sum 792825041, content-length -, transfer-enc
 empty: 200 0 bytes, sum 0, content-length 0, transfer-encoding -, application/x-test
 empty, size not known: 200 0 bytes, sum 0, content-length -, transfer-encoding chunked, application/x-test
 file: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+file, its reader from a Lock: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
 307: 200 5 bytes, sum 92746592, content-length 5, transfer-encoding -, application/x-test
 303: 200 GET with 0 bytes, content-length -
 connections: 1
@@ -24,6 +25,7 @@ size not known: 200 3000000 bytes, sum 792825041, content-length -, transfer-enc
 empty: 200 0 bytes, sum 0, content-length 0, transfer-encoding -, application/x-test
 empty, size not known: 200 0 bytes, sum 0, content-length -, transfer-encoding -, application/x-test
 file: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
+file, its reader from a Lock: 200 3000000 bytes, sum 792825041, content-length 3000000, transfer-encoding -, application/x-test
 307: 200 5 bytes, sum 92746592, content-length 5, transfer-encoding -, application/x-test
 303: 200 GET with 0 bytes, content-length -
 connections: 1

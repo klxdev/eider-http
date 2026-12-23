@@ -60,6 +60,14 @@ fn failing() -> http.Body {
     })
 }
 
+fn kept_reader(s: pool.Source) -> http.Body {
+    let f = s.open
+    let l = held(f().unwrap())
+    l.modify(|inout x: List[http.Body]| -> http.Body { x.pop().unwrap() })
+}
+
+fn held(b: http.Body) -> sync.Lock[List[http.Body]] { sync.lock(List[b]) }
+
 fn app() -> http.Handler uses io, clock {
     let mut r = router.new()
     r.post("/in", |q: http.Request| -> http.Response {
@@ -126,6 +134,9 @@ fn served(label: str, h2on: bool) uses io, net, clock, threads, fs {
     let path = "target/upload_test_{srv.port()}".bytes()
     let w = fs.write(path, b).unwrap()
     show("file", post("/in", pool.file_source(path).unwrap()))
+    // a reader that went through a Lock still has its file
+    let kept = kept_reader(pool.file_source(path).unwrap())
+    show("file, its reader from a Lock", post("/in", pool.once_source(kept, Some(BIG as u64))))
     let x = fs.remove_all(path)
     show("307", post("/again", pool.bytes_source("again".bytes())))
     show("303", post("/see", pool.bytes_source("gone".bytes())))

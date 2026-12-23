@@ -212,9 +212,13 @@ pub fn bytes_source(b: List[u8]) -> Source {
 pub fn file_source(path: List[u8]) -> Result[Source, String] uses fs, io {
     let n = fs.stat(path.copy())?.size
     Ok(Source(Some(n as u64), || -> Result[http.Body, String] {
-        let f = fd.open_owned(path.copy(), fd.READ, 0)?
+        let f = fd.open(path.copy(), fd.READ, 0)?
+        // closed when the last copy of the reader goes. In a Mutex, whose copies share it: an `Owned` by itself is
+        // dropped twice when the reader goes through a channel or a `sync.Lock`
+        let own = Mutex.new(fd.own(f))
         Ok(http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
-            match fd.read(f.raw(), max as i64) {
+            let _held = own
+            match fd.read(f, max as i64) {
                 Ok(b) => Ok(b)
                 Err(m) => Err(stream.error_text(stream.Other, m))
             }
