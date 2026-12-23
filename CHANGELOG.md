@@ -3,6 +3,10 @@
 eider-http's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## Unreleased
+
+- **The HTTP/2 client keeps a response that arrives before the request body is sent (eider-lang#278).** A server may answer early and stop the body with RST_STREAM NO_ERROR (RFC 9113 section 8.1). `h2.Client.fetch` and the pool then failed with "the stream is closed for sending" and lost the response; they now return it. `h2.answered_early` tells this case from a failure, for code that sends on a `Stream` itself.
+
 ## 0.10.1
 
 Additions only; nothing existing changes.
@@ -10,7 +14,6 @@ Additions only; nothing existing changes.
 - **`pool.Client.open`: streamed response bodies**, over HTTP/1.1 and h2. It returns the response's head and a `pool.Incoming` (a `stream.Reader` with `close`) that reads the body a piece at a time, with no size limit and no decoding (docs/pool.md "Streaming responses").
 - `pool.canceller()` and `Client.open_cancellable`: stop the reading of a streamed response from another task.
 - `client.Conn` gained `open_response`, `read_body`, `body_done` and `end_body`; `parse.Parser` gained `stream_body`, `body_done` and `idle_phase`. Nothing existing changes behaviour.
-- **The HTTP/2 client keeps a response that arrives before the request body is sent (eider-lang#278).** A server may answer early and stop the body with RST_STREAM NO_ERROR (RFC 9113 section 8.1). `h2.Client.fetch` and the pool then failed with "the stream is closed for sending" and lost the response; they now return it. `h2.answered_early` tells this case from a failure, for code that sends on a `Stream` itself.
 
 ## 0.10.0
 
