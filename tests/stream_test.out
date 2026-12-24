@@ -41,4 +41,13 @@ three
 
 200 content-type=text/plain; charset=utf-8 content-length=5 | hello
 true
-8
+-- a streamed response with a length
+200 content-length=8 | fourmore
+200 content-length=8 | fourmore
+3
+200 content-type=text/plain; charset=utf-8 content-length=5 | hello
+true
+-- a client that leaves while nothing is sent
+still there
+gone
+13

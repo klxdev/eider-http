@@ -4,6 +4,7 @@
 
 import core.sys
 import std.bytes
+import std.chan
 import std.fd
 import std.io
 import std.net
@@ -124,7 +125,7 @@ fn parser_part() uses io {
     print(body_text(p6.body_next(1000)))
 }
 
-fn app() -> router.Router uses io {
+fn app(seen: chan.Channel[i32]) -> router.Router uses io, clock {
     let mut r = router.new()
     r.route_with("POST", "/small", http.Plan(8, false), |q: http.Request| -> http.Response {
         http.text(200, "small ok")
@@ -160,6 +161,37 @@ fn app() -> router.Router uses io {
             let a = d.write(lit("one\n"))
             let b = d.write(lit("two\n"))
             let c = d.write(lit("three\n"))
+        }, false))
+        resp
+    })
+    // a body of a stated length, whole, cut short, or too long
+    for name in ["/sized", "/short", "/over"] {
+        r.get(name, |q: http.Request| -> http.Response {
+            let mut resp = http.response(200)
+            resp.set_header("Content-Length", lit("8"))
+            resp.stream = Some(http.Stream(|d: http.Duplex| -> () {
+                let a = d.write(lit("four"))
+                if name == "/short" { return }
+                let b = d.write(lit("more"))
+                if name == "/over" { let told = seen.try_send(if d.write(lit("x")).is_err() { 3 } else { 4 }) }
+            }, false))
+            resp
+        })
+    }
+    r.get("/watch", |q: http.Request| -> http.Response {
+        let mut resp = http.response(200)
+        resp.stream = Some(http.Stream(|d: http.Duplex| -> () {
+            let a = d.write(lit("x"))
+            match d.read_by(1, time.after_ms(50)) {
+                Err(e) => { if e.kind == stream.TimedOut { print("still there") } }
+                Ok(b) => { print("read something") }
+            }
+            let sent = seen.try_send(1)
+            match d.read_by(1, time.after(time.seconds(20))) {
+                Err(e) => { if e.kind == stream.BrokenPipe { print("gone") } else { print(e.message) } }
+                Ok(b) => { print("read something") }
+            }
+            let last = seen.try_send(2)
         }, false))
         resp
     })
@@ -234,7 +266,8 @@ fn main() uses io, net, clock, threads {
     let dl = time.after_ms(20000)
     let mut cfg = server.config()
     cfg.workers = 4
-    let r = app()
+    let seen: chan.Channel[i32] = chan.bounded(4)
+    let r = app(seen)
     cfg.plan = r.planner()
     let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
     let a = srv.addr()
@@ -289,6 +322,27 @@ fn main() uses io, net, clock, threads {
     show(c4.request(http.request("GET", lit("/hello")), dl))
     print(c4.open)
     c4.close()
+
+    print("-- a streamed response with a length")
+    let mut c5 = client.connect(a, dl).unwrap()
+    show(c5.request(http.request("GET", lit("/sized")), dl))
+    show(c5.request(http.request("GET", lit("/over")), dl))
+    match seen.recv(dl) {
+        chan.Value(v) => { print(v) }
+        _ => {}
+    }
+    show(c5.request(http.request("GET", lit("/hello")), dl))
+    print(c5.request(http.request("GET", lit("/short")), dl).is_err())
+    c5.close()
+
+    print("-- a client that leaves while nothing is sent")
+    let s3 = net.socket(net.IPV4, net.STREAM, false).unwrap()
+    net.connect(s3, a).unwrap()
+    // the second request stays queued and must not look like the end
+    net.send_all(s3, wire("GET /watch HTTP/1.1\nHost: x\n\nGET /hello HTTP/1.1\nHost: x\n\n")).unwrap()
+    let first = seen.recv(dl)
+    fd.close(s3).unwrap()
+    let last = seen.recv(dl)
 
     tok.cancel()
     let stats = th.join()

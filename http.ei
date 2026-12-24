@@ -84,9 +84,11 @@ impl stream.Reader for Body {
 }
 
 /// A connection a handler's `Stream` talks on: `recv(max, dl)` reads what the client sends
-/// (an upgraded connection; chunked responses have nothing to read), `send(data)` writes it
-/// (flushed at once, framed as a chunk in a chunked response), `stopping()` is true once the
-/// server is shutting down: a long-lived stream should end.
+/// (an upgraded connection), `send(data)` writes it (flushed at once, framed as a chunk in a
+/// chunked response), `stopping()` is true once the server is shutting down: a long-lived
+/// stream should end. A chunked response has nothing to read: over HTTP/1.1 its `recv` waits
+/// until `dl` (`TimedOut`) or until the client has gone (`BrokenPipe`), so a stream that has
+/// nothing to send can tell that nobody listens any more.
 pub type Duplex = {
     recv: fn(usize, time.Deadline) -> Result[List[u8], stream.Error],
     send: fn(List[u8]) -> Result[(), stream.Error],
@@ -97,7 +99,9 @@ pub type Duplex = {
 /// `run` is called on the connection's worker after the head is written and returns when the
 /// stream ends. `raw` false: a chunked body (`Transfer-Encoding: chunked`, each `send` one
 /// chunk, the terminating chunk written when `run` returns; the connection can serve the
-/// next request). `raw` true: the head is written as it is (an upgrade, `101 Switching
+/// next request), or over HTTP/1.1, if the response has a `Content-Length` header, a body of
+/// that length (a `send` beyond it fails, and the connection is closed when `run` returns
+/// before it). `raw` true: the head is written as it is (an upgrade, `101 Switching
 /// Protocols`) and the bytes that follow are the stream's own protocol; the connection is
 /// closed when `run` returns.
 pub type Stream = { run: fn(Duplex), raw: bool }
@@ -764,9 +768,22 @@ fn hex_lower(n: usize) -> List[u8] {
     out
 }
 
+/// The body length that a streamed response states: its one `Content-Length` header, if that is a
+/// number and there is no `Transfer-Encoding`.
+pub fn declared_length(r: Response) -> Option[u64] {
+    if count_s(r.headers, "content-length") != 1 || count_s(r.headers, "transfer-encoding") > 0 { return None }
+    let v = find_s(r.headers, "content-length")?
+    if v.len() == 0 || v.len() > 18 { return None }
+    for c in v {
+        if c < 48 || c > 57 { return None }
+    }
+    bytes.parse_u64(v)
+}
+
 /// The head of a streamed response (`Response.stream`, see `Stream`). Chunked (`raw` false):
 /// the status line, the program's headers minus framing headers, `Date`, `Transfer-Encoding:
-/// chunked` and `Connection: close` when `keep_alive` is false. Raw (an upgrade): the status line
+/// chunked` (or the `Content-Length` that `declared_length` finds) and `Connection: close` when
+/// `keep_alive` is false. Raw (an upgrade): the status line
 /// and all the program's headers but `Content-Length` and `Transfer-Encoding` (`Connection:
 /// Upgrade` and `Upgrade` are the program's), no body framing.
 pub fn write_stream_head(r: Response, raw: bool, keep_alive: bool, date: List[u8]) -> Result[List[u8], String] {
@@ -783,7 +800,10 @@ pub fn write_stream_head(r: Response, raw: bool, keep_alive: bool, date: List[u8
     }
     if date.len() > 0 && count(r.headers, sys.lit("date")) == 0 { put_header(inout out, sys.lit("Date"), date) }
     if !raw {
-        put_header(inout out, sys.lit("Transfer-Encoding"), sys.lit("chunked"))
+        match declared_length(r) {
+            Some(n) => { put_header(inout out, sys.lit("Content-Length"), bytes.from_u64(n)) }
+            None => { put_header(inout out, sys.lit("Transfer-Encoding"), sys.lit("chunked")) }
+        }
         if !keep_alive { put_header(inout out, sys.lit("Connection"), sys.lit("close")) }
     }
     bytes.append(inout out, sys.lit("\r\n"))

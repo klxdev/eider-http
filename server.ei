@@ -537,6 +537,35 @@ fn drain_body(link: sync.Lock[Link], t: transport.Transport, sig: Sig, cfg: Conf
 
 fn closed_err() -> stream.Error { stream.error(stream.BrokenPipe, "the connection is closed") }
 
+/// Waits until `dl` or until the client has closed its end while a response is streamed to it.
+/// What it sent meanwhile (its next request) stays queued.
+fn until_gone(t: transport.Transport, sig: Sig, dl: time.Deadline) -> stream.Error uses net, io, clock {
+    while true {
+        match fd.wait_ready_or_unpark(t.fd, fd.READY_READ, sig.pk, dl) {
+            Ok(fd.FdReady) => {
+                match net.peek(t.fd, 64) {
+                    Ok(b) => { if b.len() == 0 || (t.is_secure() && is_close_alert(b)) { return closed_err() } }
+                    Err(e) => { return closed_err() }
+                }
+                // the next request is waiting, so the descriptor stays ready: look now and then
+                if dl.expired() { return stream.error(stream.TimedOut, "timed out") }
+                time.sleep_ms(20)
+            }
+            Ok(fd.Unparked) => { return stream.error(stream.Interrupted, "the server is stopping") }
+            Ok(fd.DeadlinePassed) => { return stream.error(stream.TimedOut, "timed out") }
+            Err(e) => { return stream.error(stream.Other, "poll failed") }
+        }
+    }
+    closed_err()
+}
+
+/// Whether `b` starts with a TLS record that can only be an alert, which here means the end: type
+/// 21 (TLS 1.2), or in TLS 1.3 application data of 19 bytes (two of alert, one of type, 16 of tag).
+fn is_close_alert(b: List[u8]) -> bool {
+    if b.len() < 5 { return false }
+    b[0] == 21 || (b[0] == 23 && b[3] == 0 && b[4] == 19)
+}
+
 /// Sends a streamed response (`http.Stream`): the head, then `run` with a Duplex on the
 /// connection. Returns what ends the connection (0 keep serving, 1 lingering close, 2 close now).
 /// `left` is what the parser read beyond the request (for an upgrade: the first bytes the
@@ -549,7 +578,10 @@ fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.S
     if !t.send_by(head, time.after(cfg.write_timeout)) { return 2 }
     let pending = sync.lock(left)
     let raw = stm.raw
+    let length = if raw { None } else { http.declared_length(resp) }
+    let sent_so_far = sync.lock(0 as u64)
     let recv = |max: usize, dl: time.Deadline| -> Result[List[u8], stream.Error] {
+        if !raw { return Err(until_gone(t, sig, dl)) }
         let early = pending.modify(|inout b: List[u8]| -> List[u8] {
             if b.len() == 0 { return List.new() }
             let n = if b.len() < max { b.len() } else { max }
@@ -558,7 +590,6 @@ fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.S
             out
         })
         if early.len() > 0 { return Ok(early) }
-        if !raw { return Err(stream.error(stream.Unsupported, "a chunked response has nothing to read")) }
         while true {
             match wait_conn(t, sig, dl) {
                 Readable => {
@@ -579,7 +610,18 @@ fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.S
     }
     let send = |data: List[u8]| -> Result[(), stream.Error] {
         if data.len() == 0 { return Ok(()) }
-        let wire = if raw { data } else { http.chunk(data) }
+        match length {
+            Some(n) => {
+                let fits = sent_so_far.modify(|inout at: u64| -> bool {
+                    if data.len() as u64 > n - at { return false }
+                    at += data.len() as u64
+                    true
+                })
+                if !fits { return Err(stream.error(stream.InvalidInput, "more than the Content-Length")) }
+            }
+            None => {}
+        }
+        let wire = if raw || length.is_some() { data } else { http.chunk(data) }
         if t.send_by(wire, time.after(cfg.write_timeout)) { return Ok(()) }
         Err(closed_err())
     }
@@ -596,7 +638,11 @@ fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.S
         }
     }
     if raw { return 1 }
-    if !t.send_by(sys.lit("0\r\n\r\n"), time.after(cfg.write_timeout)) { return 2 }
+    match length {
+        // the client is waiting for the rest: only the end of the connection tells it
+        Some(n) => { if sent_so_far.get() != n { return 2 } }
+        None => { if !t.send_by(sys.lit("0\r\n\r\n"), time.after(cfg.write_timeout)) { return 2 } }
+    }
     if keep { return 0 }
     1
 }

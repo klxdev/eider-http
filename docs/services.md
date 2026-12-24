@@ -656,8 +656,11 @@ the function that builds them. The parser's side is `Parser.set_plan` and `body_
 **Streamed responses.** A response with `stream: Some(http.Stream(run, false))` is sent chunked:
 the server writes the head (`Transfer-Encoding: chunked`), calls `run` with an `http.Duplex` on
 the worker, each `write` is one flushed chunk (bounded by `write_timeout`), and the terminating
-chunk is written when `run` returns; the connection then serves the next request. `is_stopping()`
-tells a long stream the server is shutting down. A `raw` stream is an upgrade (http/ws).
+chunk is written when `run` returns; the connection then serves the next request. With a
+`Content-Length` header the body is sent as it is instead, and must have that length.
+`is_stopping()` tells a long stream the server is shutting down, and `read_by` fails with
+`BrokenPipe` once the client has gone (HTTP/1.1), which a stream with nothing to send does not
+notice otherwise. A `raw` stream is an upgrade (http/ws).
 
 ## Compression (`http/compress`)
 

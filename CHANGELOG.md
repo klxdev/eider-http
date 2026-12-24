@@ -3,6 +3,11 @@
 eider-http's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## Unreleased
+
+- **A streamed response can tell that its client has gone.** The `Duplex.recv` of a chunked response failed at once with `Unsupported`; over HTTP/1.1 it now waits until its deadline (`TimedOut`) or until the client closes the connection (`BrokenPipe`). A stream that only sends when something happens (server-sent events) kept its connection and its task until the next write.
+- **A streamed response with a `Content-Length` header keeps it** (HTTP/1.1), and its body is sent without chunked coding. The header was dropped before. Sending more than that fails; ending before it closes the connection.
+
 ## 0.10.2
 
 - **A client dropped without `close()` ends its connections (#23).** A program that dropped a `pool.Client` or an `h2.Client` with an open HTTP/2 connection waited until the server or the idle limit (90 s in the pool, none in `h2.options()`) ended it, because dropping a task's last handle joins it. The last copy now closes the connection, as `close` does. The pool's idle HTTP/1.1 connections, whose sockets stayed open, are closed the same way. Streams of an `h2.Client` fail once its last copy is gone, so keep the client as long as its streams. `h2.Client.tasks` is now an `h2.Running` instead of a list of tasks; code that only passes it on is unaffected.
