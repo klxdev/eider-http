@@ -5,6 +5,7 @@ with (`eider` in eider.toml), the PATCH its own.
 
 ## Unreleased
 
+- **A handler can learn that its client has left before there is an answer.** With `Config.watch`, `server.wait_or_gone(request, parker, deadline)` waits for what the handler waits for and for the end of the connection at once (HTTP/1.1; an HTTP/2 request is not watched). Without it such a handler went on, and kept the server from stopping.
 - **A streamed response to an HTTP/1.0 client is not chunked.** Such a client does not know the coding and took the chunk
   sizes for a part of the body. Now it gets the plain bytes, and the connection is closed after them; with a
   `Content-Length` header nothing changes. New: `http.stream_head`.

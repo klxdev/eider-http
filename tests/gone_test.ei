@@ -1,0 +1,67 @@
+// A handler that waits long learns that its client has left (server.wait_or_gone).
+import core.sys
+import std.bytes
+import std.chan
+import std.fd
+import std.net
+import std.sync
+import std.task
+import std.time
+import http
+import http.server
+
+fn lit(s: str) -> List[u8] { sys.lit(s) }
+
+fn main() uses io, net, clock, threads {
+    let heard: chan.Channel[String] = chan.bounded(16)
+    let mut cfg = server.config()
+    cfg.watch = true
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let a = srv.addr
+    let stop = task.root()
+    let h = |q: http.Request| -> http.Response {
+        let pk = sync.parker()
+        let wake = bytes.eq(q.path, lit("/wake"))
+        if wake { pk.unpark() }
+        let long: i64 = if bytes.eq(q.path, lit("/late")) { 400 } else { 10000 }
+        let how = match server.wait_or_gone(q, pk, time.after_ms(long)) {
+            server.Gone => "gone"
+            server.Woken => "woken"
+            server.Late => "late"
+        }
+        pk.close()
+        let told = heard.send(String.from(how), time.never())
+        http.text(200, how)
+    }
+    let t = spawn(|| -> () { let st = srv.serve(h, stop) })
+    let ask = |what: str, leave: bool, more: str| -> () {
+        let s = net.socket(net.IPV4, net.STREAM, false).unwrap()
+        net.connect(s, a).unwrap()
+        net.send_all(s, bytes.concat(bytes.concat(lit("GET "), lit(what)), lit(" HTTP/1.1\r\nHost: x\r\n\r\n"))).unwrap()
+        if more.len() > 0 {
+            time.sleep_ms(100)
+            net.send_all(s, lit(more)).unwrap()
+        }
+        if leave {
+            time.sleep_ms(100)
+            fd.close(s).unwrap()
+        }
+        match heard.recv(time.after_ms(5000)) {
+            chan.Value(how) => { print("{what}: {how}") }
+            _ => { print("{what}: nothing") }
+        }
+        if !leave { fd.close(s).unwrap() }
+    }
+    ask("/wait", true, "")
+    ask("/wake", false, "")
+    ask("/late", false, "")
+    // the next request is there already, and then the client leaves
+    ask("/late", false, "GET /wake HTTP/1.1\r\nHost: x\r\n\r\n")
+    match heard.recv(time.after_ms(5000)) {
+        chan.Value(how) => { print("the next: {how}") }
+        _ => { print("the next: nothing") }
+    }
+    stop.cancel()
+    t.join()
+    print("stopped")
+}
