@@ -676,8 +676,16 @@ pub fn write_response(r: Response, head_only: bool, keep_alive: bool, date: List
     }
     if date.len() > 0 && count_s(r.headers, "date") == 0 { put_header_s(inout out, "Date", date) }
     if !((r.status >= 100 && r.status < 200) || r.status == 204) {
+        // An answer to HEAD can say how long the body would be without having it.
+        let mut n = r.body.len() as u64
+        if head_only && n == 0 {
+            match find_s(r.headers, "content-length") {
+                Some(said) => { n = bytes.parse_u64(said).unwrap_or(0) }
+                None => {}
+            }
+        }
         put_s(inout out, "Content-Length: ")
-        put_u64(inout out, r.body.len() as u64)
+        put_u64(inout out, n)
         out.push(13)
         out.push(10)
     }

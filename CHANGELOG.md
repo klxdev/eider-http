@@ -7,6 +7,7 @@ with (`eider` in eider.toml), the PATCH its own.
 
 - **A streamed response can tell that its client has gone.** The `Duplex.recv` of a chunked response failed at once with `Unsupported`; over HTTP/1.1 it now waits until its deadline (`TimedOut`) or until the client closes the connection (`BrokenPipe`). A stream that only sends when something happens (server-sent events) kept its connection and its task until the next write.
 - **A streamed response with a `Content-Length` header keeps it** (HTTP/1.1), and its body is sent without chunked coding. The header was dropped before. Sending more than that fails; ending before it closes the connection.
+- **An answer to HEAD can give its own `Content-Length`** when its body is empty: how long the body would be, of a file for example. It was always 0 before.
 
 ## 0.10.2
 
