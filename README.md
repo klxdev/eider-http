@@ -161,3 +161,7 @@ when it is next to it (`scripts/check-tools.sh`).
 `VERSION` and `eider.toml` hold this package's version (semver). Before 1.0 its MAJOR.MINOR
 follows the Eider toolchain it goes with (`eider = "0.1"`) and its PATCH is its own;
 CHANGELOG.md lists the releases. A release is tagged `v<version>`.
+
+## Licence
+
+Copyright 2026 klxdev. Licensed under the [Apache License, Version 2.0](LICENSE).
