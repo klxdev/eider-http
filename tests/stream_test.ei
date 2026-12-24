@@ -261,6 +261,21 @@ fn read_responses(s: i32, n: usize, dl: time.Deadline) uses io, clock, net {
     }
 }
 
+/// Everything that comes until the server closes the connection.
+fn until_closed(s: i32, dl: time.Deadline) -> List[u8] uses io, clock, net {
+    let mut out: List[u8] = List.new()
+    while true {
+        match fd.read_by(s, 4096, dl) {
+            Ok(Some(b)) => {
+                if b.len() == 0 { return out }
+                bytes.append(inout out, b)
+            }
+            _ => { return bytes.concat(out, lit("[no end]")) }
+        }
+    }
+    out
+}
+
 fn main() uses io, net, clock, threads {
     parser_part()
     let dl = time.after_ms(20000)
@@ -334,6 +349,21 @@ fn main() uses io, net, clock, threads {
     show(c5.request(http.request("GET", lit("/hello")), dl))
     print(c5.request(http.request("GET", lit("/short")), dl).is_err())
     c5.close()
+
+    print("-- HTTP/1.0: no chunks, and the end of the connection ends the body")
+    for asked in ["GET /events HTTP/1.0\n\n", "GET /events HTTP/1.0\nConnection: keep-alive\n\n", "GET /sized HTTP/1.0\nConnection: keep-alive\n\nGET /sized HTTP/1.0\n\n"] {
+        let old = net.socket(net.IPV4, net.STREAM, false).unwrap()
+        net.connect(old, a).unwrap()
+        net.send_all(old, wire(asked)).unwrap()
+        let mut line: List[u8] = List.new()
+        for l in bytes.split(until_closed(old, dl), 10) {
+            if bytes.starts_with(l, lit("Date:")) { continue }
+            for c in l { if c != 13 { line.push(c) } }
+            line.push(47)
+        }
+        print(sys.to_string(line))
+        fd.close(old).unwrap()
+    }
 
     print("-- a client that leaves while nothing is sent")
     let s3 = net.socket(net.IPV4, net.STREAM, false).unwrap()

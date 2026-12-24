@@ -570,15 +570,18 @@ fn is_close_alert(b: List[u8]) -> bool {
 /// connection. Returns what ends the connection (0 keep serving, 1 lingering close, 2 close now).
 /// `left` is what the parser read beyond the request (for an upgrade: the first bytes the
 /// client sent after its handshake).
-fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.Stream, keep: bool, left: List[u8], cfg: Config, sh: Hub, method: List[u8], path: List[u8]) -> i32 uses net, io, clock {
-    let head = match http.write_stream_head(resp, stm.raw, keep, date_of(cfg)) {
+fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.Stream, version: i32, keep_asked: bool, left: List[u8], cfg: Config, sh: Hub, method: List[u8], path: List[u8]) -> i32 uses net, io, clock {
+    let length = if stm.raw { None } else { http.declared_length(resp) }
+    // HTTP/1.0 has no chunked coding: there the end of the connection is the end of the body
+    let chunks = !stm.raw && length.is_none() && version >= 11
+    let keep = keep_asked && (chunks || length.is_some())
+    let head = match http.stream_head(resp, stm.raw, chunks, keep, date_of(cfg)) {
         Ok(b) => b
         Err(e) => { return 2 }
     }
     if !t.send_by(head, time.after(cfg.write_timeout)) { return 2 }
     let pending = sync.lock(left)
     let raw = stm.raw
-    let length = if raw { None } else { http.declared_length(resp) }
     let sent_so_far = sync.lock(0 as u64)
     let recv = |max: usize, dl: time.Deadline| -> Result[List[u8], stream.Error] {
         if !raw { return Err(until_gone(t, sig, dl)) }
@@ -621,7 +624,7 @@ fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.S
             }
             None => {}
         }
-        let wire = if raw || length.is_some() { data } else { http.chunk(data) }
+        let wire = if chunks { http.chunk(data) } else { data }
         if t.send_by(wire, time.after(cfg.write_timeout)) { return Ok(()) }
         Err(closed_err())
     }
@@ -641,7 +644,7 @@ fn run_stream(t: transport.Transport, sig: Sig, resp: http.Response, stm: http.S
     match length {
         // the client is waiting for the rest: only the end of the connection tells it
         Some(n) => { if sent_so_far.get() != n { return 2 } }
-        None => { if !t.send_by(sys.lit("0\r\n\r\n"), time.after(cfg.write_timeout)) { return 2 } }
+        None => { if chunks && !t.send_by(sys.lit("0\r\n\r\n"), time.after(cfg.write_timeout)) { return 2 } }
     }
     if keep { return 0 }
     1
@@ -886,6 +889,7 @@ fn serve_slot(t: transport.Transport, peer: List[u8], h: http.Handler, cfg: Conf
         let head_only = is_head(req.method)
         let mut trapped = false
         let call_method = req.method.copy()
+        let call_version = req.version
         let call_path = req.path.copy()
         // `stopping` is what the last wait saw; the stop may have come after it, while the
         // rest of this request was read (a wait that saw only data, then a read that got the
@@ -941,7 +945,7 @@ fn serve_slot(t: transport.Transport, peer: List[u8], h: http.Handler, cfg: Conf
                     resp = hr
                 } else {
                     let left = bytes.slice(parser.buf, parser.pos, parser.buf.len())
-                    end = run_stream(t, sig, resp, stm, keep, left, cfg, sh, call_method, call_path)
+                    end = run_stream(t, sig, resp, stm, call_version, keep, left, cfg, sh, call_method, call_path)
                     if end == 0 { resp.keep_alive = true }
                     if end != 0 { break }
                     continue

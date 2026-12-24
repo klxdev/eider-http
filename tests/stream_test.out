@@ -47,7 +47,11 @@ true
 3
 200 content-type=text/plain; charset=utf-8 content-length=5 | hello
 true
+-- HTTP/1.0: no chunks, and the end of the connection ends the body
+HTTP/1.1 200 OK/Content-Type: text/plain/Connection: close//one/two/three//
+HTTP/1.1 200 OK/Content-Type: text/plain/Connection: close//one/two/three//
+HTTP/1.1 200 OK/Content-Length: 8//fourmoreHTTP/1.1 200 OK/Content-Length: 8/Connection: close//fourmore/
 -- a client that leaves while nothing is sent
 still there
 gone
-13
+17

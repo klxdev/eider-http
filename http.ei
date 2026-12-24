@@ -101,7 +101,8 @@ pub type Duplex = {
 /// chunk, the terminating chunk written when `run` returns; the connection can serve the
 /// next request), or over HTTP/1.1, if the response has a `Content-Length` header, a body of
 /// that length (a `send` beyond it fails, and the connection is closed when `run` returns
-/// before it). `raw` true: the head is written as it is (an upgrade, `101 Switching
+/// before it). An HTTP/1.0 client does not know the chunked coding: without a `Content-Length` it gets
+/// the plain bytes, and the connection is closed after them. `raw` true: the head is written as it is (an upgrade, `101 Switching
 /// Protocols`) and the bytes that follow are the stream's own protocol; the connection is
 /// closed when `run` returns.
 pub type Stream = { run: fn(Duplex), raw: bool }
@@ -795,6 +796,13 @@ pub fn declared_length(r: Response) -> Option[u64] {
 /// and all the program's headers but `Content-Length` and `Transfer-Encoding` (`Connection:
 /// Upgrade` and `Upgrade` are the program's), no body framing.
 pub fn write_stream_head(r: Response, raw: bool, keep_alive: bool, date: List[u8]) -> Result[List[u8], String] {
+    stream_head(r, raw, true, keep_alive, date)
+}
+
+/// `write_stream_head` for a client that may not know the chunked coding (HTTP/1.0): with
+/// `chunks` false a body of unknown length has no `Transfer-Encoding`, and ends with the
+/// connection.
+pub fn stream_head(r: Response, raw: bool, chunks: bool, keep_alive: bool, date: List[u8]) -> Result[List[u8], String] {
     check_headers(r.headers)?
     if r.status < 100 || r.status > 999 { return Err(String.from("invalid status code")) }
     let mut out = sys.lit("HTTP/1.1 ")
@@ -810,7 +818,7 @@ pub fn write_stream_head(r: Response, raw: bool, keep_alive: bool, date: List[u8
     if !raw {
         match declared_length(r) {
             Some(n) => { put_header(inout out, sys.lit("Content-Length"), bytes.from_u64(n)) }
-            None => { put_header(inout out, sys.lit("Transfer-Encoding"), sys.lit("chunked")) }
+            None => { if chunks { put_header(inout out, sys.lit("Transfer-Encoding"), sys.lit("chunked")) } }
         }
         if !keep_alive { put_header(inout out, sys.lit("Connection"), sys.lit("close")) }
     }

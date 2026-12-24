@@ -5,6 +5,9 @@ with (`eider` in eider.toml), the PATCH its own.
 
 ## Unreleased
 
+- **A streamed response to an HTTP/1.0 client is not chunked.** Such a client does not know the coding and took the chunk
+  sizes for a part of the body. Now it gets the plain bytes, and the connection is closed after them; with a
+  `Content-Length` header nothing changes. New: `http.stream_head`.
 - **A streamed response can tell that its client has gone.** The `Duplex.recv` of a chunked response failed at once with `Unsupported`; over HTTP/1.1 it now waits until its deadline (`TimedOut`) or until the client closes the connection (`BrokenPipe`). A stream that only sends when something happens (server-sent events) kept its connection and its task until the next write.
 - **A streamed response with a `Content-Length` header keeps it** (HTTP/1.1), and its body is sent without chunked coding. The header was dropped before. Sending more than that fails; ending before it closes the connection.
 - **An answer to HEAD can give its own `Content-Length`** when its body is empty: how long the body would be, of a file for example. It was always 0 before.
