@@ -13,9 +13,8 @@ import http
 import http.pool
 import http.sock
 
-/// "hello " at once, "world" after 300 ms.
-fn slow_end() -> http.Body uses clock {
-    let n = sync.lock(0 as i32)
+/// "hello " at once, "world" 300 ms after it was asked for; `n` counts the pieces asked for.
+fn slow_end(n: sync.Lock[i32]) -> http.Body uses clock {
     http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
         let i = n.modify(|inout x: i32| -> i32 {
             x += 1
@@ -45,19 +44,23 @@ fn read_until(c: i32, what: str) -> List[u8] uses io, clock {
 }
 
 fn main() uses io, net, clock, threads {
-    // the server answers while the client waits for its last piece
+    // the server answers while the client waits for its last piece: not before the client asked for it, or a client
+    // that is slow to ask sees the answer first, and rightly sends no more
+    let asked = sync.lock(0 as i32)
     let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
     let port = net.local_addr(ls).unwrap().port
     let th = spawn(|| -> bool {
         let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
         let a = read_until(c.fd.fd, "hello ")
+        let by = time.after_ms(10000)
+        while asked.get() < 2 && !by.expired() { time.sleep_ms(5) }
         let z = sock.send_by(c.fd.fd, sys.lit("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), time.after_ms(10000))
         let b = read_until(c.fd.fd, "world")
         sock.linger_close(c.fd.fd, time.after_ms(5000))
         bytes.eq(b, sys.lit("world"))
     })
     let c = pool.new()
-    match c.send(pool.call("PUT", "http://127.0.0.1:{port}/x".bytes()).with_source("text/plain", pool.once_source(slow_end(), Some(11)))) {
+    match c.send(pool.call("PUT", "http://127.0.0.1:{port}/x".bytes()).with_source("text/plain", pool.once_source(slow_end(asked), Some(11)))) {
         Ok(r) => print("answered before the last byte: {r.status}, idle connections: {c.stats().idle}")
         Err(e) => print("answered before the last byte: error: {e}")
     }
