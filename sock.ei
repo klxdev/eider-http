@@ -33,19 +33,18 @@ pub fn send_by(c: i32, data: List[u8], dl: time.Deadline) -> bool uses net, io, 
     true
 }
 
-/// Half-close, read and drop what the peer still sends until it closes, 64 KiB or `dl`,
-/// then close: the peer reads our last response instead of a reset.
+/// Half-close, read and drop what the peer still sends until it closes or `dl`, then close: the peer
+/// reads our last response instead of a reset.
 pub fn linger_close(c: i32, dl: time.Deadline) uses net, io, clock {
     let z = net.shutdown(c, net.SHUT_WRITE)
-    let mut drained: usize = 0
     let mut going = true
-    while going && drained < 65536 {
+    // (a peer that never stops sending is always ready: the deadline ends it)
+    while going && !dl.expired() {
         match fd.wait_ready(c, fd.READY_READ, dl) {
             Ok(true) => {
                 match net.try_recv(c, 16384) {
                     Ok(Some(b)) => {
                         if b.len() == 0 { going = false }
-                        drained += b.len()
                     }
                     Ok(None) => {}
                     Err(e) => { going = false }

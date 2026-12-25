@@ -108,7 +108,7 @@ a scheduler thread.
 - *Errors:* a request the parser refuses is answered with its status and the connection is
   closed. A response with a header that can't be written (a CR or LF in a value, a name
   that isn't a token) becomes `500`. Closing after a response is a lingering close: half
-  close, drain what the client still sends (up to 1 s or 64 KiB), close, so the client reads
+  close, drain what the client still sends (up to 1 s), close, so the client reads
   the response instead of a reset.
 - *Graceful shutdown (C49):* cancel the token passed to `serve`. A watcher thread blocked on
   the token sets the stop flag (one atomic load for a connection to read), unparks every

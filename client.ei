@@ -157,7 +157,12 @@ impl Conn {
         let pull = body.pull
         while true {
             let by = piece_deadline(dl, idle)
-            if self.answered(time.after_ms(0))? { return Ok(true) }
+            // an answer to a body that is already sent whole is not an early one: the connection stays good
+            let whole = match size {
+                Some(n) => sent == n
+                None => false
+            }
+            if self.answered(time.after_ms(0))? { return Ok(!whole) }
             let b = match pull(65536, by) {
                 Ok(x) => x
                 Err(e) => { return Err("request body: {e.message}") }

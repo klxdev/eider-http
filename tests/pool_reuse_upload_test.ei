@@ -1,0 +1,106 @@
+// http/pool and http/sock (#24): an answer that is there when the last byte of an upload has been sent leaves the
+// connection to the next call, and a client that is still sending after an answer that ends the connection can read it.
+
+import core.sys
+import std.bytes
+import std.fd
+import std.io
+import std.net
+import std.stream
+import std.sync
+import std.time
+import http
+import http.pool
+import http.sock
+
+/// "hello " at once, "world" after 300 ms.
+fn slow_end() -> http.Body uses clock {
+    let n = sync.lock(0 as i32)
+    http.Body(|max: usize, _dl: time.Deadline| -> Result[List[u8], stream.Error] {
+        let i = n.modify(|inout x: i32| -> i32 {
+            x += 1
+            x
+        })
+        if i == 1 { return Ok("hello ".bytes()) }
+        if i == 2 {
+            time.sleep_ms(300)
+            return Ok("world".bytes())
+        }
+        Ok(List.new())
+    })
+}
+
+fn read_until(c: i32, what: str) -> List[u8] uses io, clock {
+    let mut got: List[u8] = List.new()
+    while bytes.find(got, sys.lit(what), 0).is_none() {
+        match fd.read_by(c, 4096, time.after_ms(10000)) {
+            Ok(Some(b)) => {
+                if b.len() == 0 { break }
+                bytes.append(inout got, b)
+            }
+            _ => { break }
+        }
+    }
+    got
+}
+
+fn main() uses io, net, clock, threads {
+    // the server answers while the client waits for its last piece
+    let ls = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port = net.local_addr(ls).unwrap().port
+    let th = spawn(|| -> bool {
+        let c = stream.accept_by(ls, time.after_ms(20000)).unwrap()
+        let a = read_until(c.fd.fd, "hello ")
+        let z = sock.send_by(c.fd.fd, sys.lit("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), time.after_ms(10000))
+        let b = read_until(c.fd.fd, "world")
+        sock.linger_close(c.fd.fd, time.after_ms(5000))
+        bytes.eq(b, sys.lit("world"))
+    })
+    let c = pool.new()
+    match c.send(pool.call("PUT", "http://127.0.0.1:{port}/x".bytes()).with_source("text/plain", pool.once_source(slow_end(), Some(11)))) {
+        Ok(r) => print("answered before the last byte: {r.status}, idle connections: {c.stats().idle}")
+        Err(e) => print("answered before the last byte: error: {e}")
+    }
+    c.close()
+    let whole = th.join()
+    print("the server got the whole body: {whole}")
+
+    // the server refuses and closes; the client sends 640 KiB more before it reads
+    let ls2 = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port2 = net.local_addr(ls2).unwrap().port
+    let th2 = spawn(|| -> () {
+        let c = stream.accept_by(ls2, time.after_ms(20000)).unwrap()
+        let a = read_until(c.fd.fd, "\r\n\r\n")
+        let z = sock.send_by(c.fd.fd, sys.lit("HTTP/1.1 413 Content Too Large\r\n\r\n"), time.after_ms(10000))
+        sock.linger_close(c.fd.fd, time.after_ms(10000))
+    })
+    let s = stream.connect_by(net.ipv4(127, 0, 0, 1, port2), time.after_ms(10000)).unwrap()
+    let h = sock.send_by(s.fd, sys.lit("PUT /x HTTP/1.1\r\n\r\n"), time.after_ms(10000))
+    let mut piece: List[u8] = List.new()
+    for i in 0..65536 { piece.push(120) }
+    let mut sent = 0
+    for i in 0..10 {
+        if sock.send_by(s.fd, piece, time.after_ms(10000)) { sent += 1 }
+        time.sleep_ms(20)
+    }
+    let line = String.from_bytes(bytes.slice(read_until(s.fd, "\r\n\r\n"), 0, 12)).unwrap()
+    print("pieces sent: {sent}, then read: {line}")
+    fd.close(s.fd)
+    th2.join()
+
+    // a peer that never stops sending does not hold the close past its deadline
+    let ls3 = net.listener(net.ipv4(127, 0, 0, 1, 0), true).unwrap()
+    let port3 = net.local_addr(ls3).unwrap().port
+    let th3 = spawn(|| -> bool {
+        let c = stream.accept_by(ls3, time.after_ms(20000)).unwrap()
+        let t0 = time.mono_ms()
+        sock.linger_close(c.fd.fd, time.after_ms(300))
+        time.mono_ms() - t0 < 5000
+    })
+    let f = stream.connect_by(net.ipv4(127, 0, 0, 1, port3), time.after_ms(10000)).unwrap()
+    let end = time.after_ms(10000)
+    while !end.expired() && sock.send_by(f.fd, piece, end) {}
+    fd.close(f.fd)
+    let quick = th3.join()
+    print("closed by the deadline: {quick}")
+}
